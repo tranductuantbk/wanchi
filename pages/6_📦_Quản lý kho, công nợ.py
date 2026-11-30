@@ -448,42 +448,80 @@ def generate_doi_soat_kh_pdf(ten_kh, tong_no, df_no):
     pdf.ln(3)
     
     if not df_no.empty:
-        pdf.set_font(font_name, 'B' if has_font else '', 9)
-        pdf.set_fill_color(230, 230, 230)
-        pdf.cell(10, 10, "STT", border=1, align="C", fill=True)
-        pdf.cell(25, 10, "Ngày Xuất", border=1, align="C", fill=True)
-        pdf.cell(65, 10, "Sản Phẩm (Ghi chú)", border=1, align="C", fill=True)
-        pdf.cell(30, 10, "Tổng Tiền", border=1, align="C", fill=True)
-        pdf.cell(30, 10, "Đã Thanh Toán", border=1, align="C", fill=True)
-        pdf.cell(30, 10, "Còn Nợ", border=1, ln=True, align="C", fill=True)
+        # Tính tổng nợ theo từng đơn hàng (gom theo Ghi Chú mã đơn)
+        df_calc = df_no.reset_index(drop=True).copy()
+        order_keys = []
+        for idx, r in df_calc.iterrows():
+            gc_val = str(r.get("Ghi Chú", "") or "").strip()
+            if gc_val and gc_val != "None":
+                order_keys.append(gc_val)
+            else:
+                order_keys.append(f"__row_{idx}")
+        df_calc["_order_key"] = order_keys
+        tong_no_theo_don = df_calc.groupby("_order_key")["Còn Nợ (VNĐ)"].sum().to_dict()
 
-        pdf.set_font(font_name, "", 9)
-        stt = 1
-        for _, row in df_no.iterrows():
+        pdf.set_font(font_name, 'B' if has_font else '', 8)
+        pdf.set_fill_color(230, 230, 230)
+        pdf.cell(8, 10, "STT", border=1, align="C", fill=True)
+        pdf.cell(20, 10, "Ngày Xuất", border=1, align="C", fill=True)
+        pdf.cell(54, 10, "Sản Phẩm (Ghi chú)", border=1, align="C", fill=True)
+        pdf.cell(26, 10, "Tổng Tiền", border=1, align="C", fill=True)
+        pdf.cell(26, 10, "Đã Thanh Toán", border=1, align="C", fill=True)
+        pdf.cell(26, 10, "Còn Nợ", border=1, align="C", fill=True)
+        pdf.cell(30, 10, "Tổng Nợ Đơn Hàng", border=1, ln=True, align="C", fill=True)
+
+        total_rows = len(df_calc)
+        for i, row in df_calc.iterrows():
+            just_added_page = False
+            if pdf.get_y() > 265:
+                pdf.add_page()
+                just_added_page = True
+
+            stt = i + 1
             ngay = str(row.get("Ngày Xuất", ""))
             sp = str(row.get("Sản Phẩm", ""))
-            gc = str(row.get("Ghi Chú", ""))
-            sp_info = f"{sp} - {gc}" if gc else sp
+            gc = str(row.get("Ghi Chú", "") or "").strip()
+            sp_info = f"{sp} - {gc}" if (gc and gc != "None") else sp
             
             tt = row.get("Thành Tiền", 0)
             dt = row.get("Đã Thu Tiền (VNĐ)", 0)
             cn = row.get("Còn Nợ (VNĐ)", 0)
+
+            curr_key = row["_order_key"]
+            prev_same = (i > 0 and df_calc.loc[i - 1, "_order_key"] == curr_key)
+            next_same = (i < total_rows - 1 and df_calc.loc[i + 1, "_order_key"] == curr_key)
+
+            border_tong = "LR"
+            if not prev_same or just_added_page:
+                border_tong += "T"
+            if not next_same:
+                border_tong += "B"
+            text_tong = format_vn(tong_no_theo_don[curr_key]) if not prev_same else ""
+
+            pdf.set_font(font_name, "", 8)
+            row_start_x, row_start_y = pdf.get_x(), pdf.get_y()
+
+            # Vẽ cột Sản Phẩm trước để đo chiều cao thực tế khi text dài xuống dòng
+            pdf.set_xy(row_start_x + 28, row_start_y)
+            pdf.multi_cell(54, 7, sp_info, border=1, align="L")
+            row_h = max(7, pdf.get_y() - row_start_y)
+
+            # Vẽ STT và Ngày Xuất khớp đúng chiều cao dòng
+            pdf.set_xy(row_start_x, row_start_y)
+            pdf.cell(8, row_h, str(stt), border=1, align="C")
+            pdf.cell(20, row_h, ngay.split()[0] if ngay else "", border=1, align="C")
+
+            # Vẽ các cột số tiền
+            pdf.set_xy(row_start_x + 82, row_start_y)
+            pdf.cell(26, row_h, format_vn(tt), border=1, align="R")
+            pdf.cell(26, row_h, format_vn(dt), border=1, align="R")
+            pdf.cell(26, row_h, format_vn(cn), border=1, align="R")
+
+            # Cột cuối: Tổng Nợ Đơn Hàng (in đậm, gộp khung theo từng đơn hàng)
+            pdf.set_font(font_name, 'B' if has_font else '', 8)
+            pdf.cell(30, row_h, text_tong, border=border_tong, ln=True, align="R")
             
-            pdf.cell(10, 8, str(stt), border=1, align="C")
-            pdf.cell(25, 8, ngay.split()[0] if ngay else "", border=1, align="C")
-            
-            # Xử lý text dài
-            current_x, current_y = pdf.get_x(), pdf.get_y()
-            pdf.multi_cell(65, 8, sp_info, border=1, align="L")
-            next_y = pdf.get_y()
-            pdf.set_xy(current_x + 65, current_y)
-            
-            pdf.cell(30, next_y - current_y, format_vn(tt), border=1, align="R")
-            pdf.cell(30, next_y - current_y, format_vn(dt), border=1, align="R")
-            pdf.cell(30, next_y - current_y, format_vn(cn), border=1, ln=True, align="R")
-            stt += 1
-            
-        pdf.set_font(font_name, 'B' if has_font else '', 11)
+        pdf.set_font(font_name, 'B' if has_font else '', 10)
         pdf.cell(160, 10, "TỔNG NỢ HIỆN TẠI:", border=1, align="R")
         pdf.cell(30, 10, format_vn(tong_no) + " đ", border=1, ln=True, align="R")
 
