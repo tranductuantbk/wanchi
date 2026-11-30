@@ -742,14 +742,30 @@ with tab3:
 
                 if 'Tên Sản Phẩm' in df_items_thue.columns:
                     sp_col_thue = 'Tên Sản Phẩm'
+                elif 'Tên Sản Phẩm OEM' in df_items_thue.columns:
+                    sp_col_thue = 'Tên Sản Phẩm OEM'
                 elif 'Tên Sản Phẩm OME' in df_items_thue.columns:
                     sp_col_thue = 'Tên Sản Phẩm OME'
+                elif 'Tên SP' in df_items_thue.columns:
+                    sp_col_thue = 'Tên SP'
                 else:
                     sp_col_thue = df_items_thue.columns[0] 
 
                 df_items_thue = df_items_thue.rename(columns={sp_col_thue: 'ten_sp', 'Số Lượng': 'so_luong', 'Đơn Giá': 'don_gia'})
-                if 'Đơn Giá OME' in df_items_thue.columns:
-                    df_items_thue['don_gia'] = df_items_thue['Đơn Giá OME']
+                
+                # Hỗ trợ đầy đủ cột đơn giá của cả OEM mới, OME cũ và dự phòng
+                if 'don_gia' not in df_items_thue.columns:
+                    if 'Đơn Giá OEM' in df_items_thue.columns:
+                        df_items_thue['don_gia'] = df_items_thue['Đơn Giá OEM']
+                    elif 'Đơn Giá OME' in df_items_thue.columns:
+                        df_items_thue['don_gia'] = df_items_thue['Đơn Giá OME']
+                    else:
+                        gia_cols = [col for col in df_items_thue.columns if 'đơn giá' in str(col).lower() or str(col).lower() == 'giá']
+                        df_items_thue['don_gia'] = df_items_thue[gia_cols[0]] if gia_cols else 0
+
+                if 'so_luong' not in df_items_thue.columns:
+                    sl_cols = [col for col in df_items_thue.columns if 'số lượng' in str(col).lower()]
+                    df_items_thue['so_luong'] = df_items_thue[sl_cols[0]] if sl_cols else 0
 
                 df_items_thue['don_gia_thue'] = df_items_thue['don_gia'].astype(float).round(0)
                 
