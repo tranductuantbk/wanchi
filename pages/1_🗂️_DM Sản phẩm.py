@@ -102,7 +102,7 @@ except Exception as e:
 # ==========================================
 tab1, tab2, tab3, tab4 = st.tabs([
     "➕ Thêm SP", "📋 Danh Sách SP", 
-    "➕ Thêm SP OME", "📋 Danh Sách SP OME"
+    "➕ Thêm SP OEM", "📋 Danh Sách SP OEM"
 ])
 
 # ------------------------------------------
@@ -264,33 +264,33 @@ with tab2:
     except Exception as e: st.error(f"Lỗi: {e}")
 
 # ------------------------------------------
-# TAB 3: THÊM SP OME & CẬP NHẬT
+# TAB 3: THÊM SP OEM & CẬP NHẬT
 # ------------------------------------------
 with tab3:
     edit_ome = st.session_state.get('edit_ome_data', None)
     is_edit_ome = edit_ome is not None
 
     if is_edit_ome:
-        st.warning(f"🛠️ **CHẾ ĐỘ SỬA CHỮA OME:** Đang chỉnh sửa **{edit_ome['ten_sp']}**.")
-        if st.button("❌ Hủy chỉnh sửa OME (Quay về Thêm mới)"):
+        st.warning(f"🛠️ **CHẾ ĐỘ SỬA CHỮA OEM:** Đang chỉnh sửa **{edit_ome['ten_sp']}**.")
+        if st.button("❌ Hủy chỉnh sửa OEM (Quay về Thêm mới)"):
             st.session_state['edit_ome_data'] = None
             st.rerun()
     else:
-        st.subheader("Thêm Sản Phẩm OME Mới")
+        st.subheader("Thêm Sản Phẩm OEM Mới")
 
     with st.form("form_them_ome", clear_on_submit=not is_edit_ome):
         col_o1, col_o2 = st.columns(2)
         with col_o1:
-            ten_sp_ome = st.text_input("Tên sản phẩm OME (*)", value=edit_ome['ten_sp'] if is_edit_ome else "")
-            gia_ome = st.number_input("Giá bán OME (VNĐ)", min_value=0.0, step=1000.0, value=float(edit_ome['gia_ome']) if is_edit_ome else 0.0)
+            ten_sp_ome = st.text_input("Tên sản phẩm OEM (*)", value=edit_ome['ten_sp'] if is_edit_ome else "")
+            gia_ome = st.number_input("Giá bán OEM (VNĐ)", min_value=0.0, step=1000.0, value=float(edit_ome['gia_ome']) if is_edit_ome else 0.0)
         with col_o2:
             gia_von_ome = st.number_input("Giá Vốn / Giá thành (VNĐ)", min_value=0.0, step=1000.0, value=float(edit_ome['gia_von']) if is_edit_ome else 0.0)
             quy_cach_loc_ome = st.number_input("Quy cách lốc (SP / Lốc)", min_value=1, step=1, value=int(edit_ome.get('quy_cach_loc', 1)) if is_edit_ome else 1)
 
-        btn_label_ome = "🔄 CẬP NHẬT SP OME NÀY" if is_edit_ome else "💾 Lưu Sản Phẩm OME"
+        btn_label_ome = "🔄 CẬP NHẬT SP OEM NÀY" if is_edit_ome else "💾 Lưu Sản Phẩm OEM"
         
         if st.form_submit_button(btn_label_ome, type="primary"):
-            if not ten_sp_ome.strip(): st.warning("⚠️ Vui lòng nhập Tên sản phẩm OME!")
+            if not ten_sp_ome.strip(): st.warning("⚠️ Vui lòng nhập Tên sản phẩm OEM!")
             else:
                 json_ds_nguyen_lieu_ome = ""
 
@@ -315,36 +315,36 @@ with tab3:
                                      VALUES (%s, %s, %s, %s, %s, %s)""", 
                                   (ten_sp_ome.strip(), gia_ome, gia_von_ome, 0, quy_cach_loc_ome, json_ds_nguyen_lieu_ome))
                         conn.commit()
-                        st.success(f"✅ Đã thêm OME: {ten_sp_ome}!")
+                        st.success(f"✅ Đã thêm OEM: {ten_sp_ome}!")
                         time.sleep(1)
                         st.rerun()
                     except: 
                         conn.rollback()
-                        st.error("⚠️ Tên OME này đã tồn tại!")
+                        st.error("⚠️ Tên OEM này đã tồn tại!")
 
 # ------------------------------------------
-# TAB 4: DS SP OME
+# TAB 4: DS SP OEM
 # ------------------------------------------
 with tab4:
     try:
         df_ome = pd.read_sql("SELECT id, ten_sp, quy_cach_loc, gia_ome, gia_von, chi_phi_khac, ds_nguyen_lieu FROM public.dm_san_pham_ome ORDER BY id DESC", conn)
         
-        st.subheader("✏️ Chọn Sản Phẩm OME Để Sửa Chữa")
+        st.subheader("✏️ Chọn Sản Phẩm OEM Để Sửa Chữa")
         if not df_ome.empty:
             col_so1, col_so2 = st.columns([3, 1])
             with col_so1:
-                ome_sua_chon = st.selectbox("Chọn SP OME cần sửa toàn diện:", ["-- Chọn --"] + df_ome['ten_sp'].tolist(), key="chon_sua_ome")
+                ome_sua_chon = st.selectbox("Chọn SP OEM cần sửa toàn diện:", ["-- Chọn --"] + df_ome['ten_sp'].tolist(), key="chon_sua_ome")
             with col_so2:
                 st.write(""); st.write("")
-                if st.button("🛠️ Nạp dữ liệu qua Tab Thêm OME", use_container_width=True):
+                if st.button("🛠️ Nạp dữ liệu qua Tab Thêm OEM", use_container_width=True):
                     if ome_sua_chon != "-- Chọn --":
                         st.session_state['edit_ome_data'] = df_ome[df_ome['ten_sp'] == ome_sua_chon].iloc[0].to_dict()
-                        st.success("✅ Đã nạp thành công! Hãy bấm sang Tab '➕ Thêm SP OME' để sửa nhé.")
+                        st.success("✅ Đã nạp thành công! Hãy bấm sang Tab '➕ Thêm SP OEM' để sửa nhé.")
                         time.sleep(1.5)
                         st.rerun()
 
         st.markdown("---")
-        st.subheader("📄 Danh Sách Sản Phẩm OME")
+        st.subheader("📄 Danh Sách Sản Phẩm OEM")
         st.write("*(Nhấp đúp chuột vào cột **Quy Cách Lốc**, **Giá Bán**, **Giá Vốn** để sửa trực tiếp!)*")
         
         if not df_ome.empty:
@@ -354,9 +354,9 @@ with tab4:
                 df_hien_thi_ome,
                 column_config={
                     "id": None, 
-                    "ten_sp": st.column_config.TextColumn("Tên SP OME", disabled=True),
+                    "ten_sp": st.column_config.TextColumn("Tên SP OEM", disabled=True),
                     "quy_cach_loc": st.column_config.NumberColumn("Quy cách lốc (Sửa)", format="%d", min_value=1),
-                    "gia_ome": st.column_config.NumberColumn("Giá bán OME (Sửa)", format="%d"),
+                    "gia_ome": st.column_config.NumberColumn("Giá bán OEM (Sửa)", format="%d"),
                     "gia_von": st.column_config.NumberColumn("Giá Vốn (Sửa)", format="%d"),
                 }, use_container_width=True, hide_index=True, key="bang_gia_ome"
             )
@@ -366,7 +366,7 @@ with tab4:
                             (edited_df_ome['quy_cach_loc'] != df_hien_thi_ome['quy_cach_loc'])
             
             if diff_mask_ome.any():
-                st.warning("⚠️ CHÚ Ý: Bạn vừa chỉnh sửa dữ liệu OME trên bảng. Bạn có muốn lưu lại không?")
+                st.warning("⚠️ CHÚ Ý: Bạn vừa chỉnh sửa dữ liệu OEM trên bảng. Bạn có muốn lưu lại không?")
                 col_oluu1, col_oluu2 = st.columns(2)
                 with col_oluu1:
                     if st.button("💾 ĐỒNG Ý LƯU GIÁ MỚI", type="primary", use_container_width=True):
@@ -380,7 +380,7 @@ with tab4:
                                           (int(row['gia_ome']), float(row['gia_von']), qc_loc_ome_new, int(row['id'])))
                                 count_sp_ome += 1
                             conn.commit()
-                            st.success(f"✅ Đã cập nhật thành công {count_sp_ome} sản phẩm OME!")
+                            st.success(f"✅ Đã cập nhật thành công {count_sp_ome} sản phẩm OEM!")
                             time.sleep(1.5)
                             st.rerun()
                         except Exception as e:
@@ -391,17 +391,17 @@ with tab4:
                         st.rerun()
                 
             st.markdown("---")
-            st.subheader("🗑️ Xóa Sản Phẩm OME")
+            st.subheader("🗑️ Xóa Sản Phẩm OEM")
             col_oxoa1, col_oxoa2 = st.columns([3, 1])
-            with col_oxoa1: ome_can_xoa = st.selectbox("Chọn OME cần xóa:", ["-- Chọn --"] + df_ome['ten_sp'].tolist())
+            with col_oxoa1: ome_can_xoa = st.selectbox("Chọn OEM cần xóa:", ["-- Chọn --"] + df_ome['ten_sp'].tolist())
             with col_oxoa2:
                 st.write(""); st.write("")
-                if st.button("🚨 Xóa Hàng OME", type="primary", use_container_width=True):
+                if st.button("🚨 Xóa Hàng OEM", type="primary", use_container_width=True):
                     if ome_can_xoa != "-- Chọn --":
                         c.execute("DELETE FROM public.dm_san_pham_ome WHERE ten_sp=%s", (ome_can_xoa,))
                         conn.commit()
                         st.success("✅ Đã xóa!")
                         time.sleep(1)
                         st.rerun()
-        else: st.info("Chưa có hàng OME.")
+        else: st.info("Chưa có hàng OEM.")
     except Exception as e: pass
