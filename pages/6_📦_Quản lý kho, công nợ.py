@@ -4,7 +4,6 @@ from datetime import datetime, timedelta, timezone
 import time
 import json
 import os
-import unicodedata
 import urllib.request
 from fpdf import FPDF
 from db_utils import ensure_connection, cached_read_sql, clear_data_cache, check_password
@@ -136,97 +135,13 @@ if not st.session_state.get('_da_khoi_tao_bang_kho'):
         conn.rollback()
 
 
-def _norm_key(key):
-    """Chuẩn hóa tên cột (Unicode NFC, bỏ khoảng trắng thừa, chữ thường)."""
-    return " ".join(unicodedata.normalize("NFC", str(key)).strip().lower().split())
-
-
-def _is_valid_val(val):
-    """Kiểm tra giá trị hợp lệ (không None/NaN/rỗng/chuỗi giữ chỗ N/A)."""
-    if val is None or isinstance(val, (list, dict, tuple, set)):
-        return False
-    try:
-        if pd.isna(val):
-            return False
-    except Exception:
-        pass
-    s = str(val).strip()
-    if s == "" or s.lower() in ("none", "nan", "null", "n/a", "n\\a", "-"):
-        return False
-    return True
-
-
 def _pick_field(mapping, keys, default=""):
-    """Lấy giá trị đầu tiên hợp lệ trong mapping theo danh sách keys (hỗ trợ chuẩn hóa Unicode/chữ hoa-thường)."""
+    """Lấy giá trị đầu tiên khác None/NaN/rỗng trong mapping theo danh sách keys."""
     for k in keys:
-        if k in mapping and _is_valid_val(mapping[k]):
-            return mapping[k]
-    norm_map = {_norm_key(mk): mk for mk in mapping.keys()}
-    for k in keys:
-        nk = _norm_key(k)
-        if nk in norm_map:
-            orig_k = norm_map[nk]
-            if _is_valid_val(mapping[orig_k]):
-                return mapping[orig_k]
-    return default
-
-
-def _extract_ten_sp(mapping, default="N/A"):
-    """Trích xuất tên sản phẩm cho cả đơn Wanchi, OEM/OME và các biến thể tên cột."""
-    priority_keys = (
-        'Tên Sản Phẩm', 'Tên Sản Phẩm OEM', 'Tên Sản Phẩm OME',
-        'Tên Sản Phẩm (OEM)', 'Tên Sản Phẩm (OME)',
-        'Tên SP', 'Tên SP OEM', 'Tên SP OME', 'Tên SP (OEM)', 'Tên SP (OME)',
-        'Sản Phẩm', 'Sản Phẩm OEM', 'Sản Phẩm OME',
-        'Tên Hàng', 'Tên Hàng Hóa', 'Mặt Hàng', 'Hàng Hóa',
-        'Tên OEM', 'Tên OME', 'Hàng OEM', 'Hàng OME',
-        'ten_sp', 'ten_sp_oem', 'ten_sp_ome', 'ten_san_pham', 'san_pham',
-        'product_name', 'product', 'name'
-    )
-    val = _pick_field(mapping, priority_keys, None)
-    if val is not None:
-        return str(val).strip()
-
-    exclude_tokens = (
-        'giá', 'don_gia', 'don gia', 'price',
-        'tiền', 'thanh_tien', 'thanh tien',
-        'số lượng', 'so luong', 'so_luong', 'qty', 'quantity',
-        'loại', 'loai_gia', 'loai gia',
-        'ghi chú', 'ghi chu', 'ghi_chu', 'note',
-        'số bao', 'so bao', 'so_bao',
-        'stt', 'quy cách', 'quy cach', 'quy_cach',
-        'đơn vị', 'don vi', 'don_vi', 'dvt',
-        'xóa', 'xoa', 'chọn', 'chon',
-        'ngày', 'ngay', 'khách', 'khach',
-        'sđt', 'sdt', 'lốc', 'cái'
-    )
-    name_tokens = (
-        'tên', 'ten_sp', 'ten sp', 'ten_san_pham',
-        'sản phẩm', 'san pham', 'san_pham', 'sp',
-        'hàng', 'hang_hoa', 'oem', 'ome', 'vật tư', 'vat tu', 'item', 'product'
-    )
-
-    for mk in mapping.keys():
-        nk = _norm_key(mk)
-        if nk == 'sl' or any(tok in nk for tok in exclude_tokens):
-            continue
-        if any(tok in nk for tok in name_tokens) and _is_valid_val(mapping[mk]):
-            return str(mapping[mk]).strip()
-
-    for mk in mapping.keys():
-        nk = _norm_key(mk)
-        if nk == 'sl' or any(tok in nk for tok in exclude_tokens):
-            continue
-        if _is_valid_val(mapping[mk]):
-            s_val = str(mapping[mk]).strip()
-            if s_val.lower().startswith("giá "):
-                continue
-            try:
-                float(s_val.replace(",", "").replace(".", ""))
-                continue
-            except ValueError:
-                return s_val
-
+        if k in mapping:
+            val = mapping[k]
+            if pd.notna(val) and str(val).strip() != "":
+                return val
     return default
 
 
@@ -249,17 +164,14 @@ def get_sp_maps():
                 if ten_k and pd.notna(ten_k):
                     ten_str = str(ten_k)
                     ten_clean = ten_str.strip()
-                    ten_norm = _norm_key(ten_clean)
                     qc = r.get('quy_cach_loc')
                     qc_val = float(qc) if pd.notna(qc) and float(qc) > 0 else 1.0
                     quy_cach_map[ten_str] = qc_val
                     quy_cach_map[ten_clean] = qc_val
-                    quy_cach_map[ten_norm] = qc_val
                     gdl = r.get('gia_dai_ly')
                     if pd.notna(gdl) and float(gdl) > 0:
                         gia_dl_map[ten_str] = float(gdl)
                         gia_dl_map[ten_clean] = float(gdl)
-                        gia_dl_map[ten_norm] = float(gdl)
     return quy_cach_map, gia_dl_map
 
 
@@ -402,11 +314,11 @@ def generate_phieu_xuat_pdf(df_items, ma_don, ten_kh, conn):
     pdf.set_font(font_name, "", 10)
     quy_cach_map, _ = get_sp_maps()
     for i, row in df_items.iterrows():
-        ten = _extract_ten_sp(row, default='N/A')
+        ten = str(_pick_field(row, ('Tên Sản Phẩm', 'Tên Sản Phẩm OEM', 'Tên Sản Phẩm OME', 'Tên SP', 'ten_sp'), 'N/A')).strip()
         
         sl_cai = float(_pick_field(row, ('Số Lượng Cái', 'Số Lượng'), 0))
         
-        quy_cach = quy_cach_map.get(ten, quy_cach_map.get(_norm_key(ten), 1.0))
+        quy_cach = quy_cach_map.get(ten, 1.0)
             
         sl_loc = sl_cai / quy_cach if quy_cach > 0 else 0
         so_bao = str(_pick_field(row, ('Số Bao',), ''))
@@ -1292,12 +1204,12 @@ with tab2:
                 thanh_tien_list = []
                 
                 for _, row in df_items.iterrows():
-                    ten_sp = _extract_ten_sp(row, default='')
+                    ten_sp = str(_pick_field(row, ('Tên Sản Phẩm', 'Tên Sản Phẩm OEM', 'Tên Sản Phẩm OME', 'Tên SP', 'ten_sp'), '')).strip()
                     # Số lượng trong JSON gốc chính là Tổng Số Cái
                     sl_cai = float(_pick_field(row, ('Số Lượng', 'Số Lượng Cái'), 0))
                     sl_cai_list.append(sl_cai)
                     
-                    quy_cach = quy_cach_map.get(ten_sp, quy_cach_map.get(_norm_key(ten_sp), 1.0))
+                    quy_cach = quy_cach_map.get(ten_sp, 1.0)
                     
                     # Số lốc = Số cái / Quy cách
                     sl_loc = sl_cai / quy_cach if quy_cach > 0 else 0
@@ -1350,8 +1262,7 @@ with tab2:
                         "Thành Tiền": st.column_config.NumberColumn(disabled=True, format="%.0f"),
                         "Ghi Chú": st.column_config.TextColumn(disabled=True),
                         "Số Bao": st.column_config.TextColumn("Số Bao (Nhập tay)")
-                    },
-                    key=f"editor_xk_{ma_don_chon}"
+                    }
                 )
                 
                 c_btn1, c_btn2, c_btn3 = st.columns([2, 2, 2])
@@ -1360,7 +1271,7 @@ with tab2:
                     with c_btn1:
                         if st.button("📦 XÁC NHẬN XUẤT KHO", type="primary", use_container_width=True):
                             for item in items:
-                                ten_sp = _extract_ten_sp(item, default='')
+                                ten_sp = str(_pick_field(item, ('Tên Sản Phẩm', 'Tên Sản Phẩm OEM', 'Tên Sản Phẩm OME', 'Tên SP', 'ten_sp'), '')).strip()
                                 sl = float(_pick_field(item, ('Số Lượng', 'Số Lượng Cái'), 0)) # Đây là số lượng cái cần trừ kho
                                 
                                 # CẬP NHẬT: Lấy đơn giá quét trúng giá hàng OEM (và OME cũ)
@@ -1401,7 +1312,7 @@ with tab2:
 
                     need_img_xk = ("Ảnh" in loai_xuat_xk or "Cả" in loai_xuat_xk)
                     pdf_bytes, img_bytes = render_phieu_xuat_files(
-                        edited_df_items.to_json(orient='records', force_ascii=False), ma_don_chon, don_info['ten_kh'], need_img_xk
+                        edited_df_items.to_json(orient='records'), ma_don_chon, don_info['ten_kh'], need_img_xk
                     )
 
                     if "PDF" in loai_xuat_xk or "Cả" in loai_xuat_xk:
@@ -1414,7 +1325,7 @@ with tab2:
                     with c_btn_thu:
                         if st.button("🔄 THU HỒI ĐƠN (Trả hàng)", use_container_width=True):
                             for item in items:
-                                ten_sp = _extract_ten_sp(item, default='')
+                                ten_sp = str(_pick_field(item, ('Tên Sản Phẩm', 'Tên Sản Phẩm OEM', 'Tên Sản Phẩm OME', 'Tên SP', 'ten_sp'), '')).strip()
                                 sl = float(_pick_field(item, ('Số Lượng', 'Số Lượng Cái'), 0))
                                 c.execute("UPDATE public.dm_san_pham SET ton_kho = COALESCE(ton_kho, 0) + %s WHERE ten_sp = %s", (sl, ten_sp))
                                 c.execute("UPDATE public.dm_san_pham_ome SET ton_kho = COALESCE(ton_kho, 0) + %s WHERE ten_sp = %s", (sl, ten_sp))
@@ -1511,7 +1422,7 @@ with tab2:
                             tong_tien_gia_dl = 0
                             
                             for item in items:
-                                ten_sp = _extract_ten_sp(item, default='')
+                                ten_sp = str(_pick_field(item, ('Tên Sản Phẩm', 'Tên Sản Phẩm OEM', 'Tên Sản Phẩm OME', 'Tên SP', 'ten_sp'), '')).strip()
                                 sl = float(_pick_field(item, ('Số Lượng', 'Số Lượng Cái'), 0))
                                 
                                 # CẬP NHẬT: Lấy thành tiền quét trúng giá hàng OEM (và OME cũ)
@@ -1519,7 +1430,7 @@ with tab2:
                                 thanh_tien_sp = float(val_thanh_tien) if val_thanh_tien != "" else 0.0
                                 tong_tien_don += thanh_tien_sp
                                 
-                                gia_dl_sp = gia_dl_map.get(ten_sp, gia_dl_map.get(_norm_key(ten_sp), 0))
+                                gia_dl_sp = gia_dl_map.get(ten_sp, 0)
                                     
                                 tong_tien_gia_dl += (gia_dl_sp * sl)
                                 
