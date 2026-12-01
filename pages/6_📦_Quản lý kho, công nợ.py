@@ -4,9 +4,10 @@ from datetime import datetime, timedelta, timezone
 import time
 import json
 import os
+import unicodedata
 import urllib.request
 from fpdf import FPDF
-from db_utils import get_connection, check_password
+from db_utils import ensure_connection, cached_read_sql, clear_data_cache, check_password
 
 # ==========================================
 # CẤU HÌNH MÚI GIỜ & FONT PDF
@@ -61,103 +62,221 @@ st.header("📦 Quản Lý Kho, Công Nợ")
 # ==========================================
 # 🛡️ LÁ CHẮN CHỐNG MẤT DỮ LIỆU (DATABASE GUARD)
 # ==========================================
-conn = get_connection()
-
-def kiem_tra_du_lieu_thuc_te(connection):
-    """Hàm bắn tín hiệu kiểm tra xem Neon có đang ngủ đông không"""
-    try:
-        if connection.closed != 0:
-            return False
-        cur = connection.cursor()
-        cur.execute("SELECT 1") # Lệnh test nhẹ nhất để gọi Neon dậy
-        cur.fetchone()
-        return True
-    except:
-        return False
-
-# Kích hoạt lá chắn
-if not kiem_tra_du_lieu_thuc_te(conn):
-    # Nếu mất kết nối, thử xóa cache và gọi Neon dậy 1 lần
-    st.cache_resource.clear()
-    conn = get_connection()
-    
-    # Nếu gọi lần 2 vẫn không được -> Đóng băng hệ thống
-    if not kiem_tra_du_lieu_thuc_te(conn):
-        st.error("🚨 LÁ CHẮN BẢO VỆ DỮ LIỆU ĐANG KÍCH HOẠT!")
-        st.warning("⚠️ Mạng yếu hoặc Máy chủ Neon đang ngủ đông khiến dữ liệu xưởng chưa được tải về. Để chống tình trạng ghi đè làm mất dữ liệu cũ, hệ thống tạm thời KHÓA toàn bộ thao tác.")
-        if st.button("🔄 Bấm vào đây để tải lại kết nối", type="primary"):
-            st.rerun()
-        st.stop() # 🛑 Lệnh này sẽ chặn đứng mọi code phía dưới, không cho hiện giao diện
-
+conn = ensure_connection()
 c = conn.cursor()
 # ==========================================
 
 # ==========================================
-# KHỞI TẠO BẢNG DỮ LIỆU
+# KHỞI TẠO BẢNG DỮ LIỆU (CHỈ CHẠY 1 LẦN MỖI PHIÊN)
 # ==========================================
-try:
-    c.execute("CREATE SCHEMA IF NOT EXISTS public;")
-    c.execute('''CREATE TABLE IF NOT EXISTS public.dm_nguyen_lieu (
-                    id SERIAL PRIMARY KEY, ma_nl TEXT UNIQUE, ten_nl TEXT UNIQUE, don_vi TEXT, ton_kho REAL DEFAULT 0
-                )''')
-    
-    # Bổ sung cột don_gia cho Nguyên Vật Liệu
-    c.execute("ALTER TABLE public.dm_nguyen_lieu ADD COLUMN IF NOT EXISTS don_gia REAL DEFAULT 0")
+if not st.session_state.get('_da_khoi_tao_bang_kho'):
+    try:
+        c.execute("CREATE SCHEMA IF NOT EXISTS public;")
+        c.execute('''CREATE TABLE IF NOT EXISTS public.dm_nguyen_lieu (
+                        id SERIAL PRIMARY KEY, ma_nl TEXT UNIQUE, ten_nl TEXT UNIQUE, don_vi TEXT, ton_kho REAL DEFAULT 0
+                    )''')
+        
+        # Bổ sung cột don_gia cho Nguyên Vật Liệu
+        c.execute("ALTER TABLE public.dm_nguyen_lieu ADD COLUMN IF NOT EXISTS don_gia REAL DEFAULT 0")
 
-    c.execute('''CREATE TABLE IF NOT EXISTS public.ls_nhap_xuat_kho (
-                    id SERIAL PRIMARY KEY, ngay_thao_tac TEXT, loai_thao_tac TEXT, ten_nl TEXT, 
-                    so_luong REAL, don_gia REAL DEFAULT 0, thanh_tien REAL DEFAULT 0, ghi_chu TEXT
-                )''')
-    c.execute("ALTER TABLE public.dm_san_pham ADD COLUMN IF NOT EXISTS ton_kho REAL DEFAULT 0")
-    c.execute("ALTER TABLE public.dm_san_pham_ome ADD COLUMN IF NOT EXISTS ton_kho REAL DEFAULT 0")
-    
-    # Đảm bảo có cột quy cách lốc để tránh lỗi khi Báo cáo tồn kho truy xuất
-    c.execute("ALTER TABLE public.dm_san_pham ADD COLUMN IF NOT EXISTS quy_cach_loc REAL DEFAULT 1")
-    c.execute("ALTER TABLE public.dm_san_pham_ome ADD COLUMN IF NOT EXISTS quy_cach_loc REAL DEFAULT 1")
-    
-    # Thêm cột giá đại lý để phục vụ tính toán module Chuyển đơn (Dropship)
-    c.execute("ALTER TABLE public.dm_san_pham ADD COLUMN IF NOT EXISTS gia_dai_ly REAL DEFAULT 0")
-    c.execute("ALTER TABLE public.dm_san_pham_ome ADD COLUMN IF NOT EXISTS gia_dai_ly REAL DEFAULT 0")
-    
-    c.execute("ALTER TABLE public.don_hang ADD COLUMN IF NOT EXISTS trang_thai TEXT DEFAULT 'Chờ xuất kho'")
-    
-    # BẢNG VÀ CỘT MỚI CHO NHÀ CUNG CẤP & THANH TOÁN
-    c.execute('''CREATE TABLE IF NOT EXISTS public.dm_ncc (
-                    id SERIAL PRIMARY KEY, ten_ncc TEXT UNIQUE
-                )''')
-    c.execute("ALTER TABLE public.ls_nhap_xuat_kho ADD COLUMN IF NOT EXISTS nha_cung_cap TEXT")
-    c.execute("ALTER TABLE public.ls_nhap_xuat_kho ADD COLUMN IF NOT EXISTS khach_hang TEXT")
-    c.execute("ALTER TABLE public.ls_nhap_xuat_kho ADD COLUMN IF NOT EXISTS trang_thai_tt TEXT")
-    c.execute("ALTER TABLE public.ls_nhap_xuat_kho ADD COLUMN IF NOT EXISTS tien_da_thu REAL DEFAULT 0")
-    
-    # BẢNG MỚI ĐỂ LƯU LỊCH SỬ PHIẾU CHI
-    c.execute('''CREATE TABLE IF NOT EXISTS public.ls_phieu_chi (
-                    id SERIAL PRIMARY KEY, ma_phieu TEXT, ngay_chi TEXT, ten_ncc TEXT, tong_chi REAL, chi_tiet TEXT
-                )''')
-                
-    # BẢNG MỚI ĐỂ LƯU LỊCH SỬ CHUYỂN ĐƠN ĐẠI LÝ
-    c.execute('''CREATE TABLE IF NOT EXISTS public.ls_chuyen_don (
-                    id SERIAL PRIMARY KEY,
-                    ngay_chuyen TEXT,
-                    ma_don TEXT,
-                    dai_ly_nhan TEXT,
-                    tong_tien_don REAL DEFAULT 0,
-                    so_tien_ghi_no REAL DEFAULT 0
-                )''')
-                
-    # BẢNG MỚI ĐỂ LƯU ĐƠN NHẬP HÀNG (CHỈ TẠO ĐƠN, KHÔNG GHI CÔNG NỢ)
-    c.execute('''CREATE TABLE IF NOT EXISTS public.ls_don_nhap_hang (
-                    id SERIAL PRIMARY KEY, 
-                    ma_phieu TEXT, 
-                    ngay_tao TEXT, 
-                    ten_ncc TEXT, 
-                    tong_tien REAL DEFAULT 0, 
-                    chi_tiet TEXT, 
-                    ghi_chu TEXT
-                )''')
-    conn.commit()
-except: 
-    conn.rollback()
+        c.execute('''CREATE TABLE IF NOT EXISTS public.ls_nhap_xuat_kho (
+                        id SERIAL PRIMARY KEY, ngay_thao_tac TEXT, loai_thao_tac TEXT, ten_nl TEXT, 
+                        so_luong REAL, don_gia REAL DEFAULT 0, thanh_tien REAL DEFAULT 0, ghi_chu TEXT
+                    )''')
+        c.execute("ALTER TABLE public.dm_san_pham ADD COLUMN IF NOT EXISTS ton_kho REAL DEFAULT 0")
+        c.execute("ALTER TABLE public.dm_san_pham_ome ADD COLUMN IF NOT EXISTS ton_kho REAL DEFAULT 0")
+        
+        # Đảm bảo có cột quy cách lốc để tránh lỗi khi Báo cáo tồn kho truy xuất
+        c.execute("ALTER TABLE public.dm_san_pham ADD COLUMN IF NOT EXISTS quy_cach_loc REAL DEFAULT 1")
+        c.execute("ALTER TABLE public.dm_san_pham_ome ADD COLUMN IF NOT EXISTS quy_cach_loc REAL DEFAULT 1")
+        
+        # Thêm cột giá đại lý để phục vụ tính toán module Chuyển đơn (Dropship)
+        c.execute("ALTER TABLE public.dm_san_pham ADD COLUMN IF NOT EXISTS gia_dai_ly REAL DEFAULT 0")
+        c.execute("ALTER TABLE public.dm_san_pham_ome ADD COLUMN IF NOT EXISTS gia_dai_ly REAL DEFAULT 0")
+        
+        c.execute("ALTER TABLE public.don_hang ADD COLUMN IF NOT EXISTS trang_thai TEXT DEFAULT 'Chờ xuất kho'")
+        
+        # BẢNG VÀ CỘT MỚI CHO NHÀ CUNG CẤP & THANH TOÁN
+        c.execute('''CREATE TABLE IF NOT EXISTS public.dm_ncc (
+                        id SERIAL PRIMARY KEY, ten_ncc TEXT UNIQUE
+                    )''')
+        c.execute("ALTER TABLE public.ls_nhap_xuat_kho ADD COLUMN IF NOT EXISTS nha_cung_cap TEXT")
+        c.execute("ALTER TABLE public.ls_nhap_xuat_kho ADD COLUMN IF NOT EXISTS khach_hang TEXT")
+        c.execute("ALTER TABLE public.ls_nhap_xuat_kho ADD COLUMN IF NOT EXISTS trang_thai_tt TEXT")
+        c.execute("ALTER TABLE public.ls_nhap_xuat_kho ADD COLUMN IF NOT EXISTS tien_da_thu REAL DEFAULT 0")
+        
+        # BẢNG MỚI ĐỂ LƯU LỊCH SỬ PHIẾU CHI
+        c.execute('''CREATE TABLE IF NOT EXISTS public.ls_phieu_chi (
+                        id SERIAL PRIMARY KEY, ma_phieu TEXT, ngay_chi TEXT, ten_ncc TEXT, tong_chi REAL, chi_tiet TEXT
+                    )''')
+                    
+        # BẢNG MỚI ĐỂ LƯU LỊCH SỬ CHUYỂN ĐƠN ĐẠI LÝ
+        c.execute('''CREATE TABLE IF NOT EXISTS public.ls_chuyen_don (
+                        id SERIAL PRIMARY KEY,
+                        ngay_chuyen TEXT,
+                        ma_don TEXT,
+                        dai_ly_nhan TEXT,
+                        tong_tien_don REAL DEFAULT 0,
+                        so_tien_ghi_no REAL DEFAULT 0
+                    )''')
+                    
+        # BẢNG MỚI ĐỂ LƯU ĐƠN NHẬP HÀNG (CHỈ TẠO ĐƠN, KHÔNG GHI CÔNG NỢ)
+        c.execute('''CREATE TABLE IF NOT EXISTS public.ls_don_nhap_hang (
+                        id SERIAL PRIMARY KEY, 
+                        ma_phieu TEXT, 
+                        ngay_tao TEXT, 
+                        ten_ncc TEXT, 
+                        tong_tien REAL DEFAULT 0, 
+                        chi_tiet TEXT, 
+                        ghi_chu TEXT
+                    )''')
+        conn.commit()
+        st.session_state['_da_khoi_tao_bang_kho'] = True
+    except: 
+        conn.rollback()
+
+
+def _norm_key(key):
+    """Chuẩn hóa tên cột (Unicode NFC, bỏ khoảng trắng thừa, chữ thường)."""
+    return " ".join(unicodedata.normalize("NFC", str(key)).strip().lower().split())
+
+
+def _is_valid_val(val):
+    """Kiểm tra giá trị hợp lệ (không None/NaN/rỗng/chuỗi giữ chỗ N/A)."""
+    if val is None or isinstance(val, (list, dict, tuple, set)):
+        return False
+    try:
+        if pd.isna(val):
+            return False
+    except Exception:
+        pass
+    s = str(val).strip()
+    if s == "" or s.lower() in ("none", "nan", "null", "n/a", "n\\a", "-"):
+        return False
+    return True
+
+
+def _pick_field(mapping, keys, default=""):
+    """Lấy giá trị đầu tiên hợp lệ trong mapping theo danh sách keys (hỗ trợ chuẩn hóa Unicode/chữ hoa-thường)."""
+    for k in keys:
+        if k in mapping and _is_valid_val(mapping[k]):
+            return mapping[k]
+    norm_map = {_norm_key(mk): mk for mk in mapping.keys()}
+    for k in keys:
+        nk = _norm_key(k)
+        if nk in norm_map:
+            orig_k = norm_map[nk]
+            if _is_valid_val(mapping[orig_k]):
+                return mapping[orig_k]
+    return default
+
+
+def _extract_ten_sp(mapping, default="N/A"):
+    """Trích xuất tên sản phẩm cho cả đơn Wanchi, OEM/OME và các biến thể tên cột."""
+    priority_keys = (
+        'Tên Sản Phẩm', 'Tên Sản Phẩm OEM', 'Tên Sản Phẩm OME',
+        'Tên Sản Phẩm (OEM)', 'Tên Sản Phẩm (OME)',
+        'Tên SP', 'Tên SP OEM', 'Tên SP OME', 'Tên SP (OEM)', 'Tên SP (OME)',
+        'Sản Phẩm', 'Sản Phẩm OEM', 'Sản Phẩm OME',
+        'Tên Hàng', 'Tên Hàng Hóa', 'Mặt Hàng', 'Hàng Hóa',
+        'Tên OEM', 'Tên OME', 'Hàng OEM', 'Hàng OME',
+        'ten_sp', 'ten_sp_oem', 'ten_sp_ome', 'ten_san_pham', 'san_pham',
+        'product_name', 'product', 'name'
+    )
+    val = _pick_field(mapping, priority_keys, None)
+    if val is not None:
+        return str(val).strip()
+
+    exclude_tokens = (
+        'giá', 'don_gia', 'don gia', 'price',
+        'tiền', 'thanh_tien', 'thanh tien',
+        'số lượng', 'so luong', 'so_luong', 'qty', 'quantity',
+        'loại', 'loai_gia', 'loai gia',
+        'ghi chú', 'ghi chu', 'ghi_chu', 'note',
+        'số bao', 'so bao', 'so_bao',
+        'stt', 'quy cách', 'quy cach', 'quy_cach',
+        'đơn vị', 'don vi', 'don_vi', 'dvt',
+        'xóa', 'xoa', 'chọn', 'chon',
+        'ngày', 'ngay', 'khách', 'khach',
+        'sđt', 'sdt', 'lốc', 'cái'
+    )
+    name_tokens = (
+        'tên', 'ten_sp', 'ten sp', 'ten_san_pham',
+        'sản phẩm', 'san pham', 'san_pham', 'sp',
+        'hàng', 'hang_hoa', 'oem', 'ome', 'vật tư', 'vat tu', 'item', 'product'
+    )
+
+    for mk in mapping.keys():
+        nk = _norm_key(mk)
+        if nk == 'sl' or any(tok in nk for tok in exclude_tokens):
+            continue
+        if any(tok in nk for tok in name_tokens) and _is_valid_val(mapping[mk]):
+            return str(mapping[mk]).strip()
+
+    for mk in mapping.keys():
+        nk = _norm_key(mk)
+        if nk == 'sl' or any(tok in nk for tok in exclude_tokens):
+            continue
+        if _is_valid_val(mapping[mk]):
+            s_val = str(mapping[mk]).strip()
+            if s_val.lower().startswith("giá "):
+                continue
+            try:
+                float(s_val.replace(",", "").replace(".", ""))
+                continue
+            except ValueError:
+                return s_val
+
+    return default
+
+
+def get_sp_maps():
+    """Tải bảng tra cứu quy_cach_loc và gia_dai_ly 1 lần (có cache) để tránh N+1 SQL."""
+    quy_cach_map = {}
+    gia_dl_map = {}
+    try:
+        df_o = cached_read_sql("SELECT ten_sp, quy_cach_loc, gia_dai_ly FROM public.dm_san_pham_ome")
+    except Exception:
+        df_o = pd.DataFrame()
+    try:
+        df_c = cached_read_sql("SELECT ten_sp, quy_cach_loc, gia_dai_ly FROM public.dm_san_pham")
+    except Exception:
+        df_c = pd.DataFrame()
+    for df_src in (df_o, df_c):
+        if not df_src.empty:
+            for _, r in df_src.iterrows():
+                ten_k = r.get('ten_sp')
+                if ten_k and pd.notna(ten_k):
+                    ten_str = str(ten_k)
+                    ten_clean = ten_str.strip()
+                    ten_norm = _norm_key(ten_clean)
+                    qc = r.get('quy_cach_loc')
+                    qc_val = float(qc) if pd.notna(qc) and float(qc) > 0 else 1.0
+                    quy_cach_map[ten_str] = qc_val
+                    quy_cach_map[ten_clean] = qc_val
+                    quy_cach_map[ten_norm] = qc_val
+                    gdl = r.get('gia_dai_ly')
+                    if pd.notna(gdl) and float(gdl) > 0:
+                        gia_dl_map[ten_str] = float(gdl)
+                        gia_dl_map[ten_clean] = float(gdl)
+                        gia_dl_map[ten_norm] = float(gdl)
+    return quy_cach_map, gia_dl_map
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def render_phieu_xuat_files(items_json_v, ma_don_v, ten_kh_v, need_img_v):
+    df_it = pd.DataFrame(json.loads(items_json_v))
+    pdf_out = generate_phieu_xuat_pdf(df_it, ma_don_v, ten_kh_v, None)
+    img_out = convert_pdf_to_png(pdf_out) if need_img_v else None
+    return pdf_out, img_out
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def render_phieu_chi_reexport(ten_ncc_v, ma_phieu_v, tong_chi_v, ngay_chi_v, chi_tiet_json_v, need_img_v):
+    df_ct_v = pd.DataFrame(json.loads(chi_tiet_json_v))
+    pdf_out = generate_phieu_chi_pdf(ten_ncc_v, ma_phieu_v, tong_chi_v, ngay_chi_v, df_ct_v)
+    img_out = convert_pdf_to_png(pdf_out) if need_img_v else None
+    return pdf_out, img_out
 
 def format_vn(value):
     try: return "{:,.0f}".format(value).replace(",", ".")
@@ -281,26 +400,16 @@ def generate_phieu_xuat_pdf(df_items, ma_don, ten_kh, conn):
     pdf.cell(35, 10, "Số Bao", 1, 1, "C", True)
 
     pdf.set_font(font_name, "", 10)
-    c_pdf = conn.cursor()
+    quy_cach_map, _ = get_sp_maps()
     for i, row in df_items.iterrows():
-        ten = str(row.get('Tên Sản Phẩm', row.get('Tên Sản Phẩm OME', 'N/A')))
+        ten = _extract_ten_sp(row, default='N/A')
         
-        sl_cai = float(row.get('Số Lượng Cái', row.get('Số Lượng', 0)))
+        sl_cai = float(_pick_field(row, ('Số Lượng Cái', 'Số Lượng'), 0))
         
-        quy_cach = 1.0
-        try:
-            c_pdf.execute("SELECT quy_cach_loc FROM public.dm_san_pham WHERE ten_sp = %s", (ten,))
-            res = c_pdf.fetchone()
-            if res: quy_cach = float(res[0])
-            else:
-                c_pdf.execute("SELECT quy_cach_loc FROM public.dm_san_pham_ome WHERE ten_sp = %s", (ten,))
-                res2 = c_pdf.fetchone()
-                if res2: quy_cach = float(res2[0])
-        except:
-            pass
+        quy_cach = quy_cach_map.get(ten, quy_cach_map.get(_norm_key(ten), 1.0))
             
         sl_loc = sl_cai / quy_cach if quy_cach > 0 else 0
-        so_bao = str(row.get('Số Bao', ''))
+        so_bao = str(_pick_field(row, ('Số Bao',), ''))
 
         pdf.cell(10, 8, str(i+1), 1, 0, "C")
         pdf.cell(75, 8, ten, 1, 0, "L")
@@ -725,6 +834,7 @@ with tab1:
                 try:
                     c.execute("INSERT INTO public.dm_ncc (ten_ncc) VALUES (%s)", (ten_ncc.strip(),))
                     conn.commit()
+                    clear_data_cache()
                     st.success("✅ Đã thêm Nhà Cung Cấp thành công!")
                     time.sleep(1); st.rerun()
                 except Exception as e:
@@ -735,7 +845,7 @@ with tab1:
 
     st.markdown("**🔍 Theo dõi Hóa đơn & Công Nợ NCC**")
     try:
-        df_ncc = pd.read_sql("SELECT ten_ncc FROM public.dm_ncc ORDER BY id DESC", conn)
+        df_ncc = cached_read_sql("SELECT id, ten_ncc FROM public.dm_ncc ORDER BY id DESC")
         danh_sach_ncc = df_ncc['ten_ncc'].tolist() if not df_ncc.empty else []
         
         col_cn1, col_cn2 = st.columns([1, 2])
@@ -743,7 +853,7 @@ with tab1:
             ncc_chon_cong_no = st.selectbox("Lọc công nợ theo Nhà Cung Cấp:", ["-- Chọn NCC --"] + danh_sach_ncc)
         
         if ncc_chon_cong_no != "-- Chọn NCC --":
-            df_no = pd.read_sql(f"SELECT id, ngay_thao_tac, ten_nl, so_luong, don_gia, thanh_tien, ghi_chu FROM public.ls_nhap_xuat_kho WHERE nha_cung_cap='{ncc_chon_cong_no}' AND trang_thai_tt='Chưa thanh toán' AND loai_thao_tac='Nhập NVL'", conn)
+            df_no = cached_read_sql("SELECT id, ngay_thao_tac, ten_nl, so_luong, don_gia, thanh_tien, ghi_chu FROM public.ls_nhap_xuat_kho WHERE nha_cung_cap=%s AND trang_thai_tt='Chưa thanh toán' AND loai_thao_tac='Nhập NVL'", params=(ncc_chon_cong_no,))
             
             if not df_no.empty:
                 tong_no = df_no['thanh_tien'].sum()
@@ -830,11 +940,10 @@ with tab1:
                         if not ids_to_pay:
                             st.error("⚠️ Vui lòng tích chọn ít nhất 1 khoản nợ từ bảng trên để thanh toán!")
                         else:
-                            ids_tuple = tuple(ids_to_pay)
                             if len(ids_to_pay) == 1:
                                 c.execute("UPDATE public.ls_nhap_xuat_kho SET trang_thai_tt='Đã thanh toán' WHERE id = %s", (ids_to_pay[0],))
                             else:
-                                c.execute(f"UPDATE public.ls_nhap_xuat_kho SET trang_thai_tt='Đã thanh toán' WHERE id IN {ids_tuple}")
+                                c.execute("UPDATE public.ls_nhap_xuat_kho SET trang_thai_tt='Đã thanh toán' WHERE id = ANY(%s)", (ids_to_pay,))
                             
                             ngay_chi_hien_tai = lay_gio_vn().strftime("%d/%m/%Y %H:%M")
                             ma_phieu_chi = f"PC_{int(time.time())}"
@@ -845,6 +954,7 @@ with tab1:
                                       (ma_phieu_chi, ngay_chi_hien_tai, ncc_chon_cong_no, float(tong_chi_chon), chi_tiet_json))
                             conn.commit()
                             don_dep_lich_su_chi()
+                            clear_data_cache()
                             
                             st.session_state['pdf_phieu_chi'] = generate_phieu_chi_pdf(ncc_chon_cong_no, ma_phieu_chi, tong_chi_chon, ngay_chi_hien_tai, selected_rows)
                             st.session_state['ten_file_chi'] = f"PhieuChi_{ncc_chon_cong_no}.pdf"
@@ -882,7 +992,7 @@ with tab1:
                 try:
                     c.execute("INSERT INTO public.dm_nguyen_lieu (ma_nl, ten_nl, don_vi, don_gia) VALUES (%s, %s, %s, %s)", 
                               (ma_nl or f"VT{int(time.time())}", ten_nl.strip(), don_vi, don_gia_nl))
-                    conn.commit(); st.success("✅ Đã thêm!"); time.sleep(1); st.rerun()
+                    conn.commit(); clear_data_cache(); st.success("✅ Đã thêm!"); time.sleep(1); st.rerun()
                 except: st.error("⚠️ Lỗi: Trùng tên hoặc mã vật tư!")
             else: st.warning("Vui lòng nhập Tên Vật Tư!")
 
@@ -894,7 +1004,7 @@ with tab1:
     with col_ds_nl:
         st.markdown("**📦 Danh Sách Nguyên Vật Liệu**")
         try:
-            df_nl = pd.read_sql("SELECT id, ma_nl, ten_nl, don_vi, don_gia FROM public.dm_nguyen_lieu ORDER BY id DESC", conn)
+            df_nl = cached_read_sql("SELECT id, ma_nl, ten_nl, don_vi, don_gia FROM public.dm_nguyen_lieu ORDER BY id DESC")
             if not df_nl.empty:
                 df_nl = df_nl.fillna({"ma_nl": "", "ten_nl": "", "don_vi": "", "don_gia": 0.0})
                 edited_nl = st.data_editor(
@@ -920,6 +1030,7 @@ with tab1:
                                 c.execute("UPDATE public.dm_nguyen_lieu SET ma_nl=%s, ten_nl=%s, don_vi=%s, don_gia=%s WHERE id=%s",
                                           (str(row['ma_nl']).strip(), str(row['ten_nl']).strip(), str(row['don_vi']).strip(), float(row['don_gia']), int(row['id'])))
                             conn.commit()
+                            clear_data_cache()
                             st.success(f"✅ Đã cập nhật thành công!"); time.sleep(1); st.rerun()
                         except Exception as e:
                             conn.rollback()
@@ -931,7 +1042,7 @@ with tab1:
                     if nl_can_xoa != "-- Chọn --":
                         try:
                             c.execute("DELETE FROM public.dm_nguyen_lieu WHERE ten_nl=%s", (nl_can_xoa,))
-                            conn.commit(); st.success(f"✅ Đã xóa: {nl_can_xoa}"); time.sleep(1); st.rerun()
+                            conn.commit(); clear_data_cache(); st.success(f"✅ Đã xóa: {nl_can_xoa}"); time.sleep(1); st.rerun()
                         except Exception as e:
                             conn.rollback(); st.error(f"Lỗi: {e}")
             else: st.info("Kho NVL đang trống.")
@@ -940,7 +1051,7 @@ with tab1:
     with col_ds_ncc:
         st.markdown("**🏢 Danh Sách Nhà Cung Cấp**")
         try:
-            df_ncc_list = pd.read_sql("SELECT id, ten_ncc FROM public.dm_ncc ORDER BY id DESC", conn)
+            df_ncc_list = cached_read_sql("SELECT id, ten_ncc FROM public.dm_ncc ORDER BY id DESC")
             if not df_ncc_list.empty:
                 edited_ncc = st.data_editor(
                     df_ncc_list,
@@ -959,6 +1070,7 @@ with tab1:
                             for _, r in edited_ncc[diff_ncc].iterrows():
                                 c.execute("UPDATE public.dm_ncc SET ten_ncc=%s WHERE id=%s", (str(r['ten_ncc']).strip(), int(r['id'])))
                             conn.commit()
+                            clear_data_cache()
                             st.success("✅ Đã cập nhật!"); time.sleep(1); st.rerun()
                         except Exception as e:
                             conn.rollback(); st.error("Lỗi cập nhật hoặc tên đã tồn tại!")
@@ -969,7 +1081,7 @@ with tab1:
                     if ncc_can_xoa != "-- Chọn --":
                         try:
                             c.execute("DELETE FROM public.dm_ncc WHERE ten_ncc=%s", (ncc_can_xoa,))
-                            conn.commit(); st.success(f"✅ Đã xóa: {ncc_can_xoa}"); time.sleep(1); st.rerun()
+                            conn.commit(); clear_data_cache(); st.success(f"✅ Đã xóa: {ncc_can_xoa}"); time.sleep(1); st.rerun()
                         except Exception as e:
                             conn.rollback(); st.error(f"Lỗi: {e}")
             else: st.info("Chưa có Nhà cung cấp nào.")
@@ -986,10 +1098,10 @@ with tab2:
             st.session_state.gio_nhap_kho = []
 
         try:
-            df_ncc = pd.read_sql("SELECT ten_ncc FROM public.dm_ncc", conn)
+            df_ncc = cached_read_sql("SELECT ten_ncc FROM public.dm_ncc")
             danh_sach_ncc = df_ncc['ten_ncc'].tolist() if not df_ncc.empty else []
             
-            df_nl_ton = pd.read_sql("SELECT ten_nl FROM public.dm_nguyen_lieu", conn)
+            df_nl_ton = cached_read_sql("SELECT ten_nl FROM public.dm_nguyen_lieu")
             danh_sach_nl = df_nl_ton['ten_nl'].tolist() if not df_nl_ton.empty else []
             
             ncc_chon = st.selectbox("🏢 Chọn Nhà Cung Cấp:", ["-- Chọn NCC --"] + danh_sach_ncc)
@@ -1070,6 +1182,7 @@ with tab2:
                                   (ma_phieu_nhap, ngay_nhap_str, ten_ncc_luu, tong_tien, chi_tiet_json, ghi_chu))
                         conn.commit()
                         don_dep_lich_su_don_nhap() # Giữ 10 đơn gần nhất
+                        clear_data_cache()
                         
                         pdf_nhap = generate_phieu_nhap_pdf(ma_phieu_nhap, ten_ncc_luu, df_luu, tong_tien, ghi_chu, ngay_nhap_str)
                         st.session_state['pdf_phieu_nhap'] = pdf_nhap
@@ -1108,7 +1221,7 @@ with tab2:
         st.markdown("---")
         st.markdown("#### 📋 Danh sách 10 Đơn Nhập Hàng gần nhất (Chưa ghi nhận công nợ)")
         try:
-            df_don_nhap = pd.read_sql("SELECT id, ma_phieu, ngay_tao, ten_ncc, tong_tien, ghi_chu FROM public.ls_don_nhap_hang ORDER BY id DESC LIMIT 10", conn)
+            df_don_nhap = cached_read_sql("SELECT id, ma_phieu, ngay_tao, ten_ncc, tong_tien, ghi_chu FROM public.ls_don_nhap_hang ORDER BY id DESC LIMIT 10")
             if not df_don_nhap.empty:
                 df_don_nhap.insert(0, "Xóa Đơn", False)
                 df_don_nhap.columns = ["Xóa Đơn", "ID", "Mã Phiếu", "Ngày Tạo", "Nhà Cung Cấp", "Tổng Tiền (VNĐ)", "Ghi Chú"]
@@ -1136,8 +1249,9 @@ with tab2:
                         if len(ids_to_delete) == 1:
                             c.execute("DELETE FROM public.ls_don_nhap_hang WHERE id = %s", (ids_to_delete[0],))
                         else:
-                            c.execute(f"DELETE FROM public.ls_don_nhap_hang WHERE id IN {tuple(ids_to_delete)}")
+                            c.execute("DELETE FROM public.ls_don_nhap_hang WHERE id = ANY(%s)", (ids_to_delete,))
                         conn.commit()
+                        clear_data_cache()
                         st.success("✅ Đã xóa đơn khỏi lịch sử thành công!")
                         time.sleep(1.5); st.rerun()
             else:
@@ -1148,7 +1262,7 @@ with tab2:
     elif "3. Xuất Kho" in chuyem_muc:
         st.markdown("#### 🚚 Quản Lý Xuất Kho & Thu Hồi Đơn")
         try:
-            df_dh = pd.read_sql("SELECT id, ma_don, ten_kh, ngay_tao, trang_thai, chi_tiet FROM public.don_hang ORDER BY id DESC", conn)
+            df_dh = cached_read_sql("SELECT id, ma_don, ten_kh, ngay_tao, trang_thai, chi_tiet FROM public.don_hang ORDER BY id DESC")
             if not df_dh.empty:
                 df_dh['trang_thai'] = df_dh['trang_thai'].fillna('Chờ xuất kho')
                 options = [f"[{row['trang_thai']}] {row['ma_don']} - {row['ten_kh']}" for _, row in df_dh.iterrows()]
@@ -1158,7 +1272,7 @@ with tab2:
                 don_info = df_dh[df_dh['ma_don'] == ma_don_chon].iloc[0]
                 
                 ten_khach_hang_hien_tai = don_info['ten_kh']
-                la_dai_ly = "đại lý" in ten_khach_hang_hien_tai.lower()
+                la_dai_ly = "đại lý" in str(ten_khach_hang_hien_tai).lower()
                 
                 # Mặc định chọn "Chưa thanh toán" (index=0) cho mọi đơn xuất kho
                 trang_thai_tt_xuat = st.selectbox(
@@ -1167,38 +1281,30 @@ with tab2:
                     index=0 if la_dai_ly else 1
                 )
                 
-                items = json.loads(don_info['chi_tiet'])
+                items = json.loads(don_info['chi_tiet']) if pd.notna(don_info['chi_tiet']) and str(don_info['chi_tiet']).strip() else []
                 df_items = pd.DataFrame(items)
                 
                 # Xử lý để hiển thị đúng Số Lượng Lốc, Số Lượng Cái
+                quy_cach_map, _ = get_sp_maps()
                 sl_loc_list = []
                 sl_cai_list = []
                 don_gia_list = []
                 thanh_tien_list = []
                 
                 for _, row in df_items.iterrows():
-                    ten_sp = row.get('Tên Sản Phẩm', row.get('Tên Sản Phẩm OME', ''))
+                    ten_sp = _extract_ten_sp(row, default='')
                     # Số lượng trong JSON gốc chính là Tổng Số Cái
-                    sl_cai = float(row.get('Số Lượng', 0))
+                    sl_cai = float(_pick_field(row, ('Số Lượng', 'Số Lượng Cái'), 0))
                     sl_cai_list.append(sl_cai)
                     
-                    quy_cach = 1.0
-                    try:
-                        c.execute("SELECT quy_cach_loc FROM public.dm_san_pham WHERE ten_sp = %s", (ten_sp,))
-                        res = c.fetchone()
-                        if res: quy_cach = float(res[0])
-                        else:
-                            c.execute("SELECT quy_cach_loc FROM public.dm_san_pham_ome WHERE ten_sp = %s", (ten_sp,))
-                            res2 = c.fetchone()
-                            if res2: quy_cach = float(res2[0])
-                    except: pass
+                    quy_cach = quy_cach_map.get(ten_sp, quy_cach_map.get(_norm_key(ten_sp), 1.0))
                     
                     # Số lốc = Số cái / Quy cách
                     sl_loc = sl_cai / quy_cach if quy_cach > 0 else 0
                     sl_loc_list.append(sl_loc)
                     
-                    # Lấy đơn giá đảm bảo quét trúng giá hàng OME nếu có
-                    val_gia = row.get('Đơn Giá OME', row.get('Đơn Giá', row.get('Giá', 0)))
+                    # Lấy đơn giá đảm bảo quét trúng giá hàng OEM (và OME cũ) nếu có
+                    val_gia = _pick_field(row, ('Đơn Giá OEM', 'Đơn Giá OME', 'Đơn Giá', 'Giá', 'don_gia'), 0)
                     don_gia_goc = float(val_gia) if pd.notna(val_gia) and val_gia != "" else 0.0
                     
                     # Giữ nguyên đơn giá (không chia 0.95 nữa)
@@ -1213,6 +1319,8 @@ with tab2:
                     df_items['Đơn Giá'] = don_gia_list
                 if 'Giá' in df_items.columns:
                     df_items['Giá'] = don_gia_list
+                if 'Đơn Giá OEM' in df_items.columns:
+                    df_items['Đơn Giá OEM'] = don_gia_list
                 if 'Đơn Giá OME' in df_items.columns:
                     df_items['Đơn Giá OME'] = don_gia_list
                 df_items['Thành Tiền'] = thanh_tien_list
@@ -1231,16 +1339,19 @@ with tab2:
                     hide_index=True,
                     column_config={
                         "Tên Sản Phẩm": st.column_config.TextColumn(disabled=True),
+                        "Tên Sản Phẩm OEM": st.column_config.TextColumn(disabled=True),
                         "Tên Sản Phẩm OME": st.column_config.TextColumn(disabled=True),
                         "Số Lượng Lốc": st.column_config.NumberColumn("Số Lượng (Lốc)", disabled=True, format="%.2f"),
                         "Số Lượng Cái": st.column_config.NumberColumn("Số Lượng (Cái)", disabled=True, format="%.0f"),
                         "Đơn Giá": st.column_config.NumberColumn(disabled=True, format="%.0f"),
+                        "Đơn Giá OEM": st.column_config.NumberColumn(disabled=True, format="%.0f"),
                         "Đơn Giá OME": st.column_config.NumberColumn(disabled=True, format="%.0f"),
                         "Giá": st.column_config.NumberColumn(disabled=True, format="%.0f"),
                         "Thành Tiền": st.column_config.NumberColumn(disabled=True, format="%.0f"),
                         "Ghi Chú": st.column_config.TextColumn(disabled=True),
                         "Số Bao": st.column_config.TextColumn("Số Bao (Nhập tay)")
-                    }
+                    },
+                    key=f"editor_xk_{ma_don_chon}"
                 )
                 
                 c_btn1, c_btn2, c_btn3 = st.columns([2, 2, 2])
@@ -1249,19 +1360,19 @@ with tab2:
                     with c_btn1:
                         if st.button("📦 XÁC NHẬN XUẤT KHO", type="primary", use_container_width=True):
                             for item in items:
-                                ten_sp = item.get('Tên Sản Phẩm', item.get('Tên Sản Phẩm OME'))
-                                sl = float(item.get('Số Lượng', 0)) # Đây là số lượng cái cần trừ kho
+                                ten_sp = _extract_ten_sp(item, default='')
+                                sl = float(_pick_field(item, ('Số Lượng', 'Số Lượng Cái'), 0)) # Đây là số lượng cái cần trừ kho
                                 
-                                # CẬP NHẬT: Lấy đơn giá quét trúng giá hàng OME
-                                val_gia_sp = item.get('Đơn Giá OME', item.get('Đơn Giá', item.get('Giá', 0)))
+                                # CẬP NHẬT: Lấy đơn giá quét trúng giá hàng OEM (và OME cũ)
+                                val_gia_sp = _pick_field(item, ('Đơn Giá OEM', 'Đơn Giá OME', 'Đơn Giá', 'Giá', 'don_gia'), 0)
                                 don_gia_sp = float(val_gia_sp) if val_gia_sp != "" else 0.0
                                 
                                 thanh_tien_sp = sl * don_gia_sp
                                 # Phân loại Doanh Thu hay Công Nợ ngay lúc lưu
                                 tien_da_thu_sp = thanh_tien_sp if trang_thai_tt_xuat == "Đã thanh toán" else 0
                                 
-                                c.execute("UPDATE public.dm_san_pham SET ton_kho = ton_kho - %s WHERE ten_sp = %s", (sl, ten_sp))
-                                c.execute("UPDATE public.dm_san_pham_ome SET ton_kho = ton_kho - %s WHERE ten_sp = %s", (sl, ten_sp))
+                                c.execute("UPDATE public.dm_san_pham SET ton_kho = COALESCE(ton_kho, 0) - %s WHERE ten_sp = %s", (sl, ten_sp))
+                                c.execute("UPDATE public.dm_san_pham_ome SET ton_kho = COALESCE(ton_kho, 0) - %s WHERE ten_sp = %s", (sl, ten_sp))
                                 
                                 c.execute("""INSERT INTO public.ls_nhap_xuat_kho 
                                              (ngay_thao_tac, loai_thao_tac, ten_nl, so_luong, don_gia, thanh_tien, tien_da_thu, ghi_chu, khach_hang, trang_thai_tt) 
@@ -1269,12 +1380,12 @@ with tab2:
                                           (lay_gio_vn().strftime("%d/%m/%Y %H:%M"), ten_sp, -sl, don_gia_sp, thanh_tien_sp, tien_da_thu_sp, f"Đơn {ma_don_chon}", ten_khach_hang_hien_tai, trang_thai_tt_xuat))
                                 
                             c.execute("UPDATE public.don_hang SET trang_thai = 'Đã xuất kho' WHERE ma_don = %s", (ma_don_chon,))
-                            conn.commit(); st.success("Đã xuất kho và lưu số liệu thành công!"); time.sleep(1.5); st.rerun()
+                            conn.commit(); clear_data_cache(); st.success("Đã xuất kho và lưu số liệu thành công!"); time.sleep(1.5); st.rerun()
                     
                     with c_btn2:
                         if st.button("❌ HỦY ĐƠN NÀY", use_container_width=True):
                             c.execute("UPDATE public.don_hang SET trang_thai = 'Đã hủy' WHERE ma_don = %s", (ma_don_chon,))
-                            conn.commit(); st.warning("Đã hủy đơn."); time.sleep(1); st.rerun()
+                            conn.commit(); clear_data_cache(); st.warning("Đã hủy đơn."); time.sleep(1); st.rerun()
 
                 elif don_info['trang_thai'] == 'Đã xuất kho':
                     st.markdown("**📁 Tùy chọn in Phiếu Xuất Kho:**")
@@ -1287,31 +1398,33 @@ with tab2:
                     )
                     
                     c_dl1, c_dl2, c_btn_thu = st.columns([1, 1, 1])
-                    
-                    pdf_bytes = generate_phieu_xuat_pdf(edited_df_items, ma_don_chon, don_info['ten_kh'], conn)
-                    img_bytes = convert_pdf_to_png(pdf_bytes)
+
+                    need_img_xk = ("Ảnh" in loai_xuat_xk or "Cả" in loai_xuat_xk)
+                    pdf_bytes, img_bytes = render_phieu_xuat_files(
+                        edited_df_items.to_json(orient='records', force_ascii=False), ma_don_chon, don_info['ten_kh'], need_img_xk
+                    )
 
                     if "PDF" in loai_xuat_xk or "Cả" in loai_xuat_xk:
                         with c_dl1:
                             st.download_button("🖨️ TẢI PHIẾU (PDF)", pdf_bytes, f"PhieuXuat_{ma_don_chon}.pdf", "application/pdf", use_container_width=True)
-                    if ("Ảnh" in loai_xuat_xk or "Cả" in loai_xuat_xk) and img_bytes:
+                    if need_img_xk and img_bytes:
                         with c_dl2:
                             st.download_button("🖼️ TẢI PHIẾU (ẢNH)", img_bytes, f"PhieuXuat_{ma_don_chon}.png", "image/png", use_container_width=True)
                     
                     with c_btn_thu:
                         if st.button("🔄 THU HỒI ĐƠN (Trả hàng)", use_container_width=True):
                             for item in items:
-                                ten_sp = item.get('Tên Sản Phẩm', item.get('Tên Sản Phẩm OME'))
-                                sl = float(item.get('Số Lượng', 0))
-                                c.execute("UPDATE public.dm_san_pham SET ton_kho = ton_kho + %s WHERE ten_sp = %s", (sl, ten_sp))
-                                c.execute("UPDATE public.dm_san_pham_ome SET ton_kho = ton_kho + %s WHERE ten_sp = %s", (sl, ten_sp))
+                                ten_sp = _extract_ten_sp(item, default='')
+                                sl = float(_pick_field(item, ('Số Lượng', 'Số Lượng Cái'), 0))
+                                c.execute("UPDATE public.dm_san_pham SET ton_kho = COALESCE(ton_kho, 0) + %s WHERE ten_sp = %s", (sl, ten_sp))
+                                c.execute("UPDATE public.dm_san_pham_ome SET ton_kho = COALESCE(ton_kho, 0) + %s WHERE ten_sp = %s", (sl, ten_sp))
                                 c.execute("INSERT INTO public.ls_nhap_xuat_kho (ngay_thao_tac, loai_thao_tac, ten_nl, so_luong, ghi_chu, khach_hang) VALUES (%s, 'Thu hồi đơn', %s, %s, %s, %s)", (lay_gio_vn().strftime("%d/%m/%Y %H:%M"), ten_sp, sl, f"Thu hồi đơn {ma_don_chon}", don_info['ten_kh']))
                             
                             # Xóa khoản công nợ/doanh thu ứng với mã đơn này khỏi bảng ls_nhap_xuat_kho
                             c.execute("DELETE FROM public.ls_nhap_xuat_kho WHERE (ghi_chu = %s OR ghi_chu LIKE %s) AND loai_thao_tac = 'Xuất Bán'", (f"Đơn {ma_don_chon}", f"Đơn {ma_don_chon} (%"))
 
                             c.execute("UPDATE public.don_hang SET trang_thai = 'Đã thu hồi' WHERE ma_don = %s", (ma_don_chon,))
-                            conn.commit(); st.info("Đã thu hồi hàng về kho và xóa công nợ/doanh thu gốc."); time.sleep(1.5); st.rerun()
+                            conn.commit(); clear_data_cache(); st.info("Đã thu hồi hàng về kho và xóa công nợ/doanh thu gốc."); time.sleep(1.5); st.rerun()
                 else:
                     st.info(f"Đơn hàng này đang ở trạng thái: **{don_info['trang_thai']}**")
 
@@ -1321,7 +1434,7 @@ with tab2:
             st.markdown("---")
             st.markdown("#### 📋 Bảng Danh Sách Phiếu Xuất Kho & Thu Hồi")
             try:
-                df_ls_xuat = pd.read_sql("""
+                df_ls_xuat = cached_read_sql("""
                     SELECT 
                         MAX(ngay_thao_tac) as "Ngày Thao Tác", 
                         ghi_chu as "Số Phiếu (Ghi chú)", 
@@ -1336,7 +1449,7 @@ with tab2:
                     GROUP BY ghi_chu, loai_thao_tac
                     ORDER BY MAX(id) DESC
                     LIMIT 100
-                """, conn)
+                """)
                 
                 if not df_ls_xuat.empty:
                     df_ls_xuat['Thanh Toán'] = df_ls_xuat['Thanh Toán'].fillna('---')
@@ -1359,10 +1472,10 @@ with tab2:
         
         try:
             # Lấy danh sách đơn hàng chờ xuất
-            df_dh = pd.read_sql("SELECT id, ma_don, ten_kh, ngay_tao, trang_thai, chi_tiet FROM public.don_hang WHERE trang_thai IN ('Chờ xuất kho', 'Mới tạo') ORDER BY id DESC", conn)
+            df_dh = cached_read_sql("SELECT id, ma_don, ten_kh, ngay_tao, trang_thai, chi_tiet FROM public.don_hang WHERE trang_thai IN ('Chờ xuất kho', 'Mới tạo') ORDER BY id DESC")
             
             # Lấy danh sách đại lý/khách hàng hiện có trong lịch sử công nợ
-            df_kh = pd.read_sql("SELECT DISTINCT khach_hang FROM public.ls_nhap_xuat_kho WHERE khach_hang IS NOT NULL AND khach_hang != ''", conn)
+            df_kh = cached_read_sql("SELECT DISTINCT khach_hang FROM public.ls_nhap_xuat_kho WHERE khach_hang IS NOT NULL AND khach_hang != ''")
             ds_dai_ly = df_kh['khach_hang'].tolist() if not df_kh.empty else []
 
             if not df_dh.empty:
@@ -1371,7 +1484,7 @@ with tab2:
                 don_chon_str = st.selectbox("📌 Chọn Đơn Hàng Cần Chuyển", options)
                 ma_don_chon = don_chon_str.split("] ")[1].split(" - ")[0]
                 don_info = df_dh[df_dh['ma_don'] == ma_don_chon].iloc[0]
-                items = json.loads(don_info['chi_tiet'])
+                items = json.loads(don_info['chi_tiet']) if pd.notna(don_info['chi_tiet']) and str(don_info['chi_tiet']).strip() else []
                 
                 st.markdown("---")
                 # Chọn đại lý nhận đơn
@@ -1385,7 +1498,7 @@ with tab2:
                 
                 st.write("**Chi tiết hàng hóa trong đơn gốc:**")
                 df_items = pd.DataFrame(items)
-                cols_to_show = [c for c in ['Tên Sản Phẩm', 'Tên Sản Phẩm OME', 'Số Lượng', 'Đơn Giá', 'Đơn Giá OME', 'Thành Tiền', 'Thành Tiền OME'] if c in df_items.columns]
+                cols_to_show = [c for c in ['Tên Sản Phẩm', 'Tên Sản Phẩm OEM', 'Tên Sản Phẩm OME', 'Số Lượng', 'Đơn Giá', 'Đơn Giá OEM', 'Đơn Giá OME', 'Thành Tiền', 'Thành Tiền OEM', 'Thành Tiền OME'] if c in df_items.columns]
                 st.dataframe(df_items[cols_to_show], use_container_width=True, hide_index=True)
 
                 if st.button("🚀 XÁC NHẬN CHUYỂN ĐƠN & GHI CÔNG NỢ", type="primary", use_container_width=True):
@@ -1393,34 +1506,20 @@ with tab2:
                         st.error("⚠️ Vui lòng chọn hoặc nhập tên Đại lý nhận chuyển đơn!")
                     else:
                         with st.spinner("⏳ Đang xử lý bóc tách và tính toán công nợ..."):
+                            _, gia_dl_map = get_sp_maps()
                             tong_tien_don = 0
                             tong_tien_gia_dl = 0
                             
                             for item in items:
-                                ten_sp = item.get('Tên Sản Phẩm', item.get('Tên Sản Phẩm OME', ''))
-                                sl = float(item.get('Số Lượng', 0))
+                                ten_sp = _extract_ten_sp(item, default='')
+                                sl = float(_pick_field(item, ('Số Lượng', 'Số Lượng Cái'), 0))
                                 
-                                # CẬP NHẬT: Lấy thành tiền quét trúng giá hàng OME
-                                val_thanh_tien = item.get('Thành Tiền OME', item.get('Thành Tiền', 0))
+                                # CẬP NHẬT: Lấy thành tiền quét trúng giá hàng OEM (và OME cũ)
+                                val_thanh_tien = _pick_field(item, ('Thành Tiền OEM', 'Thành Tiền OME', 'Thành Tiền', 'thanh_tien'), 0)
                                 thanh_tien_sp = float(val_thanh_tien) if val_thanh_tien != "" else 0.0
                                 tong_tien_don += thanh_tien_sp
                                 
-                                # Tra cứu giá đại lý từ database
-                                gia_dl_sp = 0
-                                try:
-                                    # Thử tìm trong bảng sản phẩm chuẩn
-                                    c.execute("SELECT gia_dai_ly FROM public.dm_san_pham WHERE ten_sp = %s", (ten_sp,))
-                                    res = c.fetchone()
-                                    if res and res[0]: 
-                                        gia_dl_sp = float(res[0])
-                                    else:
-                                        # Thử tìm trong bảng OME
-                                        c.execute("SELECT gia_dai_ly FROM public.dm_san_pham_ome WHERE ten_sp = %s", (ten_sp,))
-                                        res2 = c.fetchone()
-                                        if res2 and res2[0]: 
-                                            gia_dl_sp = float(res2[0])
-                                except Exception:
-                                    pass 
+                                gia_dl_sp = gia_dl_map.get(ten_sp, gia_dl_map.get(_norm_key(ten_sp), 0))
                                     
                                 tong_tien_gia_dl += (gia_dl_sp * sl)
                                 
@@ -1445,6 +1544,7 @@ with tab2:
                             
                             conn.commit()
                             don_dep_lich_su_chuyen_don() # Chỉ giữ 50 đơn gần nhất
+                            clear_data_cache()
                             
                             st.success(f"✅ Đã chuyển đơn thành công cho đại lý {ten_dai_ly_chot}!")
                             st.success(f"💰 Đã tính và cộng khoản công nợ: {format_vn(so_tien_ghi_no)} VNĐ vào tài khoản đại lý.")
@@ -1458,8 +1558,8 @@ with tab2:
     elif "1. Nhập NVL, NCC" in chuyem_muc:
         st.markdown("#### 📥 Nhập Nguyên Vật Liệu từ Nhà Cung Cấp")
         try:
-            df_nl_ton = pd.read_sql("SELECT ten_nl, don_vi FROM public.dm_nguyen_lieu", conn)
-            try: df_ncc = pd.read_sql("SELECT ten_ncc FROM public.dm_ncc", conn)
+            df_nl_ton = cached_read_sql("SELECT ten_nl, don_vi FROM public.dm_nguyen_lieu")
+            try: df_ncc = cached_read_sql("SELECT ten_ncc FROM public.dm_ncc")
             except: df_ncc = pd.DataFrame()
             danh_sach_ncc = df_ncc['ten_ncc'].tolist() if not df_ncc.empty else ["-- Chưa có Nhà Cung Cấp --"]
 
@@ -1490,6 +1590,7 @@ with tab2:
                                       (ngay_tt, nl_chon, sl_tt, don_gia, thanh_tien, ghi_chu, ncc_chon, trang_thai_tt))
                             conn.commit()
                             don_dep_lich_su_nhap_nvl()
+                            clear_data_cache()
                             st.success(f"✅ Đã ghi nhận lô hàng từ {ncc_chon} vào Lịch sử & Công nợ!")
                             time.sleep(2); st.rerun()
                 
@@ -1497,7 +1598,7 @@ with tab2:
                 st.markdown("---")
                 st.markdown("#### 📋 Danh sách 100 Lần Nhập NVL, NCC Gần Nhất")
                 try:
-                    df_ls_nhap = pd.read_sql("SELECT id, ngay_thao_tac, nha_cung_cap, ten_nl, so_luong, don_gia, thanh_tien, trang_thai_tt, ghi_chu FROM public.ls_nhap_xuat_kho WHERE loai_thao_tac='Nhập NVL' ORDER BY id DESC LIMIT 100", conn)
+                    df_ls_nhap = cached_read_sql("SELECT id, ngay_thao_tac, nha_cung_cap, ten_nl, so_luong, don_gia, thanh_tien, trang_thai_tt, ghi_chu FROM public.ls_nhap_xuat_kho WHERE loai_thao_tac='Nhập NVL' ORDER BY id DESC LIMIT 100")
                     if not df_ls_nhap.empty:
                         df_ls_nhap.insert(0, "Xóa Phiếu", False)
                         df_ls_nhap.columns = ["Xóa Phiếu", "ID", "Ngày Nhập", "Nhà Cung Cấp", "Vật Tư", "Số Lượng", "Đơn Giá (VNĐ)", "Thành Tiền (VNĐ)", "Trạng Thái", "Ghi Chú"]
@@ -1528,8 +1629,9 @@ with tab2:
                                 if len(ids_to_delete) == 1:
                                     c.execute("DELETE FROM public.ls_nhap_xuat_kho WHERE id = %s", (ids_to_delete[0],))
                                 else:
-                                    c.execute(f"DELETE FROM public.ls_nhap_xuat_kho WHERE id IN {tuple(ids_to_delete)}")
+                                    c.execute("DELETE FROM public.ls_nhap_xuat_kho WHERE id = ANY(%s)", (ids_to_delete,))
                                 conn.commit()
+                                clear_data_cache()
                                 st.success("✅ Đã xóa phiếu nhập thành công! Hệ thống đã tự động gỡ khoản này khỏi Công nợ và Chi phí.")
                                 time.sleep(1.5); st.rerun()
                     else:
@@ -1543,8 +1645,8 @@ with tab2:
     elif "2. Nhập Thành Phẩm" in chuyem_muc:
         st.markdown("#### 📦 Nhập Thành Phẩm Vừa Sản Xuất")
         try:
-            df_sp_chuan = pd.read_sql("SELECT ten_sp, ton_kho, 'chuẩn' as loai FROM public.dm_san_pham", conn)
-            df_sp_ome = pd.read_sql("SELECT ten_sp, ton_kho, 'ome' as loai FROM public.dm_san_pham_ome", conn)
+            df_sp_chuan = cached_read_sql("SELECT ten_sp, ton_kho, 'chuẩn' as loai FROM public.dm_san_pham")
+            df_sp_ome = cached_read_sql("SELECT ten_sp, ton_kho, 'oem' as loai FROM public.dm_san_pham_ome")
             df_all_sp = pd.concat([df_sp_chuan, df_sp_ome]).dropna(subset=['ten_sp']).reset_index(drop=True)
             
             if not df_all_sp.empty:
@@ -1563,7 +1665,7 @@ with tab2:
                         ngay_tt = lay_gio_vn().strftime("%d/%m/%Y %H:%M")
 
                         bang_update = "public.dm_san_pham" if loai_sp == 'chuẩn' else "public.dm_san_pham_ome"
-                        c.execute(f"UPDATE {bang_update} SET ton_kho = ton_kho + %s WHERE ten_sp = %s", (sl_nhap, sp_chon))
+                        c.execute(f"UPDATE {bang_update} SET ton_kho = COALESCE(ton_kho, 0) + %s WHERE ten_sp = %s", (sl_nhap, sp_chon))
                         
                         ghi_chu_sp = f"Sản xuất hoàn thành ({don_vi_nhap})"
                         c.execute("""INSERT INTO public.ls_nhap_xuat_kho (ngay_thao_tac, loai_thao_tac, ten_nl, so_luong, ghi_chu) 
@@ -1571,6 +1673,7 @@ with tab2:
                         
                         conn.commit()
                         don_dep_lich_su_nhap_tp()
+                        clear_data_cache()
                         st.success(f"✅ Đã nhập {sl_nhap} {don_vi_nhap} {sp_chon} vào kho!")
                         time.sleep(2); st.rerun()
                 
@@ -1578,8 +1681,9 @@ with tab2:
                 st.markdown("---")
                 st.markdown("#### 📋 Danh sách 100 Lần Nhập Thành Phẩm Gần Nhất")
                 
-                df_ls_nhap_tp = pd.read_sql("SELECT id, ngay_thao_tac, ten_nl, so_luong, ghi_chu FROM public.ls_nhap_xuat_kho WHERE loai_thao_tac='Nhập Thành Phẩm' ORDER BY id DESC LIMIT 100", conn)
+                df_ls_nhap_tp = cached_read_sql("SELECT id, ngay_thao_tac, ten_nl, so_luong, ghi_chu FROM public.ls_nhap_xuat_kho WHERE loai_thao_tac='Nhập Thành Phẩm' ORDER BY id DESC LIMIT 100")
                 if not df_ls_nhap_tp.empty:
+                    df_ls_nhap_tp = df_ls_nhap_tp.fillna({"so_luong": 0.0, "ghi_chu": ""})
                     df_ls_nhap_tp.insert(0, "Xóa Phiếu", False)
                     df_ls_nhap_tp.columns = ["Xóa Phiếu", "ID", "Ngày Nhập", "Tên Sản Phẩm", "Số Lượng (Bộ/Thành phẩm)", "Ghi Chú (Đơn vị)"]
 
@@ -1599,13 +1703,14 @@ with tab2:
                     )
 
                     # Xử lý Cập nhật (Sửa số lượng / Ghi chú)
-                    diff_mask_tp = (edited_nhap_tp['Số Lượng (Bộ/Thành phẩm)'] != df_ls_nhap_tp['Số Lượng (Bộ/Thành phẩm)']) | \
-                                   (edited_nhap_tp['Ghi Chú (Đơn vị)'] != df_ls_nhap_tp['Ghi Chú (Đơn vị)'])
+                    edited_tp_cmp = edited_nhap_tp.fillna({"Số Lượng (Bộ/Thành phẩm)": 0.0, "Ghi Chú (Đơn vị)": ""})
+                    diff_mask_tp = (edited_tp_cmp['Số Lượng (Bộ/Thành phẩm)'] != df_ls_nhap_tp['Số Lượng (Bộ/Thành phẩm)']) | \
+                                   (edited_tp_cmp['Ghi Chú (Đơn vị)'] != df_ls_nhap_tp['Ghi Chú (Đơn vị)'])
                     
                     if diff_mask_tp.any():
                         st.warning("⚠️ Bạn vừa sửa dữ liệu nhập kho. Vui lòng bấm LƯU để tự động tính và cập nhật bù lại vào Tồn kho.")
                         if st.button("💾 LƯU THAY ĐỔI PHIẾU NHẬP", type="primary"):
-                            for _, row in edited_nhap_tp[diff_mask_tp].iterrows():
+                            for _, row in edited_tp_cmp[diff_mask_tp].iterrows():
                                 id_phieu = row['ID']
                                 old_qty = df_ls_nhap_tp[df_ls_nhap_tp['ID'] == id_phieu]['Số Lượng (Bộ/Thành phẩm)'].iloc[0]
                                 new_qty = row['Số Lượng (Bộ/Thành phẩm)']
@@ -1616,13 +1721,14 @@ with tab2:
                                 
                                 # Cập nhật tồn kho (Cộng thêm hoặc trừ bớt phần chênh lệch)
                                 if qty_diff != 0:
-                                    c.execute("UPDATE public.dm_san_pham SET ton_kho = ton_kho + %s WHERE ten_sp = %s", (qty_diff, sp_name))
-                                    c.execute("UPDATE public.dm_san_pham_ome SET ton_kho = ton_kho + %s WHERE ten_sp = %s", (qty_diff, sp_name))
+                                    c.execute("UPDATE public.dm_san_pham SET ton_kho = COALESCE(ton_kho, 0) + %s WHERE ten_sp = %s", (qty_diff, sp_name))
+                                    c.execute("UPDATE public.dm_san_pham_ome SET ton_kho = COALESCE(ton_kho, 0) + %s WHERE ten_sp = %s", (qty_diff, sp_name))
                                 
                                 # Cập nhật lịch sử
                                 c.execute("UPDATE public.ls_nhap_xuat_kho SET so_luong = %s, ghi_chu = %s WHERE id = %s", (new_qty, new_note, id_phieu))
                                 
                             conn.commit()
+                            clear_data_cache()
                             st.success("✅ Đã tính toán và cập nhật lại Báo cáo tồn kho thành phẩm!")
                             time.sleep(1.5); st.rerun()
 
@@ -1636,13 +1742,14 @@ with tab2:
                                 sp_name = row['Tên Sản Phẩm']
                                 
                                 # Trừ lại tồn kho vì thao tác này là xóa phiếu đã nhập
-                                c.execute("UPDATE public.dm_san_pham SET ton_kho = ton_kho - %s WHERE ten_sp = %s", (qty_to_revert, sp_name))
-                                c.execute("UPDATE public.dm_san_pham_ome SET ton_kho = ton_kho - %s WHERE ten_sp = %s", (qty_to_revert, sp_name))
+                                c.execute("UPDATE public.dm_san_pham SET ton_kho = COALESCE(ton_kho, 0) - %s WHERE ten_sp = %s", (qty_to_revert, sp_name))
+                                c.execute("UPDATE public.dm_san_pham_ome SET ton_kho = COALESCE(ton_kho, 0) - %s WHERE ten_sp = %s", (qty_to_revert, sp_name))
                                 
                                 # Xóa phiếu khỏi lịch sử
                                 c.execute("DELETE FROM public.ls_nhap_xuat_kho WHERE id = %s", (id_phieu,))
                                 
                             conn.commit()
+                            clear_data_cache()
                             st.success("✅ Đã xóa phiếu! Hệ thống đã tự động gỡ sản lượng này khỏi Báo cáo tồn kho.")
                             time.sleep(1.5); st.rerun()
                 else:
@@ -1658,7 +1765,7 @@ with tab_kh:
     st.subheader("👤 Theo Dõi & Thu Hồi Công Nợ Khách Hàng / Đại Lý")
     try:
         # Tải danh sách đơn xuất bán chưa thanh toán hết (kể cả có trả 1 phần)
-        df_kh_no = pd.read_sql("SELECT id, ngay_thao_tac, khach_hang, ten_nl, so_luong, don_gia, thanh_tien, COALESCE(tien_da_thu, 0) as tien_da_thu, ghi_chu FROM public.ls_nhap_xuat_kho WHERE loai_thao_tac='Xuất Bán' AND trang_thai_tt='Chưa thanh toán' ORDER BY khach_hang, id ASC", conn)
+        df_kh_no = cached_read_sql("SELECT id, ngay_thao_tac, khach_hang, ten_nl, so_luong, don_gia, thanh_tien, COALESCE(tien_da_thu, 0) as tien_da_thu, ghi_chu FROM public.ls_nhap_xuat_kho WHERE loai_thao_tac='Xuất Bán' AND trang_thai_tt='Chưa thanh toán' ORDER BY khach_hang, id ASC")
         
         if not df_kh_no.empty:
             df_kh_no['tien_con_no'] = df_kh_no['thanh_tien'] - df_kh_no['tien_da_thu']
@@ -1669,9 +1776,9 @@ with tab_kh:
                 df_hien_thi_kh = df_kh_no[df_kh_no['khach_hang'] == kh_chon].copy()
                 tong_tien_no_don_hang = df_hien_thi_kh['tien_con_no'].sum()
                 
-                # Fetch pending (unapplied) payments cho khách hàng này kèm chi tiết
-                c.execute("SELECT id, ngay_thao_tac, tien_da_thu, ghi_chu FROM public.ls_nhap_xuat_kho WHERE loai_thao_tac = 'Thu Tiền' AND khach_hang = %s AND trang_thai_tt = 'Chưa cấn trừ' ORDER BY id DESC", (kh_chon,))
-                tien_tam_records = c.fetchall()
+                # Fetch pending (unapplied) payments cho khách hàng này kèm chi tiết (có cache)
+                df_tam_q = cached_read_sql("SELECT id, ngay_thao_tac, tien_da_thu, ghi_chu FROM public.ls_nhap_xuat_kho WHERE loai_thao_tac = 'Thu Tiền' AND khach_hang = %s AND trang_thai_tt = 'Chưa cấn trừ' ORDER BY id DESC", params=(kh_chon,))
+                tien_tam_records = list(df_tam_q.itertuples(index=False, name=None)) if not df_tam_q.empty else []
                 tien_thu_chua_can_tru = sum([r[2] for r in tien_tam_records]) if tien_tam_records else 0.0
                 tong_no_thuc_te = tong_tien_no_don_hang - tien_thu_chua_can_tru
                 
@@ -1707,8 +1814,9 @@ with tab_kh:
                             if len(ids_to_delete) == 1:
                                 c.execute("DELETE FROM public.ls_nhap_xuat_kho WHERE id = %s", (ids_to_delete[0],))
                             else:
-                                c.execute(f"DELETE FROM public.ls_nhap_xuat_kho WHERE id IN {tuple(ids_to_delete)}")
+                                c.execute("DELETE FROM public.ls_nhap_xuat_kho WHERE id = ANY(%s)", (ids_to_delete,))
                             conn.commit()
+                            clear_data_cache()
                             st.success("✅ Đã thu hồi khoản tiền lưu tạm thành công!")
                             time.sleep(1.5); st.rerun()
                 
@@ -1785,6 +1893,7 @@ with tab_kh:
                                          VALUES (%s, 'Thu Tiền', %s, %s, 'Khách thanh toán (Chưa cấn trừ)', 'Chưa cấn trừ')""", 
                                       (ngay_tt_str, kh_chon, so_tien_thu))
                             conn.commit()
+                            clear_data_cache()
                             st.success(f"✅ Đã xác nhận khách thanh toán {format_vn(so_tien_thu)} VNĐ. (Tiền được lưu tạm, nợ đơn hàng chưa giảm)")
                             time.sleep(2.5); st.rerun()
                         else:
@@ -1821,6 +1930,7 @@ with tab_kh:
                                               (ngay_tt_str, kh_chon, -tien_tru_vao_du))
                                 
                                 conn.commit()
+                                clear_data_cache()
                                 st.success(f"✅ Đã cấn trừ thành công {format_vn(so_tien_thu)} VNĐ vào công nợ đơn hàng của {kh_chon}!")
                                 time.sleep(2.5); st.rerun()
                         else:
@@ -1862,7 +1972,7 @@ with tab_kh:
                         if len(ids_to_update) == 1:
                             c.execute("UPDATE public.ls_nhap_xuat_kho SET tien_da_thu = thanh_tien, trang_thai_tt='Đã thanh toán' WHERE id = %s", (ids_to_update[0],))
                         else:
-                            c.execute(f"UPDATE public.ls_nhap_xuat_kho SET tien_da_thu = thanh_tien, trang_thai_tt='Đã thanh toán' WHERE id IN {tuple(ids_to_update)}")
+                            c.execute("UPDATE public.ls_nhap_xuat_kho SET tien_da_thu = thanh_tien, trang_thai_tt='Đã thanh toán' WHERE id = ANY(%s)", (ids_to_update,))
                         
                         # Giảm khoản tiền lưu tạm nếu có
                         tien_tru_vao_du = min(tien_duoc_gach, tien_thu_chua_can_tru)
@@ -1873,6 +1983,7 @@ with tab_kh:
                                       (lay_gio_vn().strftime("%d/%m/%Y"), kh_chon, -tien_tru_vao_du))
                                       
                         conn.commit()
+                        clear_data_cache()
                         st.success("✅ Đã gạch nợ thành công!")
                         time.sleep(1.5); st.rerun()
         else:
@@ -1885,12 +1996,12 @@ with tab3:
     st.subheader("📦 Tồn Kho Thành Phẩm")
     try:
         # Lấy thêm cột quy_cach_loc để phục vụ quy đổi lốc <-> cái
-        df_tc = pd.read_sql("SELECT id, ten_sp, ton_kho, COALESCE(quy_cach_loc, 1) as quy_cach_loc, 'chuẩn' as loai FROM public.dm_san_pham", conn)
-        df_to = pd.read_sql("SELECT id, ten_sp, ton_kho, COALESCE(quy_cach_loc, 1) as quy_cach_loc, 'ome' as loai FROM public.dm_san_pham_ome", conn)
+        df_tc = cached_read_sql("SELECT id, ten_sp, ton_kho, COALESCE(quy_cach_loc, 1) as quy_cach_loc, 'chuẩn' as loai FROM public.dm_san_pham")
+        df_to = cached_read_sql("SELECT id, ten_sp, ton_kho, COALESCE(quy_cach_loc, 1) as quy_cach_loc, 'oem' as loai FROM public.dm_san_pham_ome")
         
         df_tp = pd.concat([df_tc, df_to]).dropna(subset=['id']).reset_index(drop=True)
         df_tp['ton_kho'] = df_tp['ton_kho'].fillna(0.0)
-        df_tp['quy_cach_loc'] = df_tp['quy_cach_loc'].fillna(1.0)
+        df_tp['quy_cach_loc'] = df_tp['quy_cach_loc'].fillna(1.0).replace(0, 1.0)
         
         # Tạo các cột hiển thị: Lốc và Cái
         df_tp['ton_kho_loc'] = df_tp['ton_kho'] / df_tp['quy_cach_loc']
@@ -1914,15 +2025,17 @@ with tab3:
             submit_ton_kho = st.form_submit_button("💾 LƯU TỒN KHO THÀNH PHẨM", type="primary", use_container_width=True)
             
             if submit_ton_kho:
-                diff_tp = (edited_tp['ton_kho_loc'] != df_tp['ton_kho_loc'])
+                edited_tp_cmp = edited_tp.fillna({'ton_kho_loc': 0.0})
+                diff_tp = (edited_tp_cmp['ton_kho_loc'] != df_tp['ton_kho_loc'])
                 if diff_tp.any():
-                    changed_tp = edited_tp[diff_tp]
+                    changed_tp = edited_tp_cmp[diff_tp]
                     for _, row in changed_tp.iterrows():
                         bang_update = "public.dm_san_pham" if row['loai'] == 'chuẩn' else "public.dm_san_pham_ome"
                         # Tự động tính số cái = số lốc nhập vào * quy cách lốc
                         so_cai_moi = float(row['ton_kho_loc']) * float(row['quy_cach_loc'])
                         c.execute(f"UPDATE {bang_update} SET ton_kho=%s WHERE id=%s", (so_cai_moi, int(row['id'])))
                     conn.commit()
+                    clear_data_cache()
                     st.success("✅ Đã tính toán và cập nhật tồn kho Thành phẩm!")
                     time.sleep(1.5)
                     st.rerun()
@@ -1934,7 +2047,7 @@ with tab3:
 with tab4:
     st.subheader("🕰️ Lịch sử Thanh toán Công nợ (50 phiếu gần nhất)")
     try:
-        df_ls_chi = pd.read_sql("SELECT ma_phieu, ngay_chi, ten_ncc, tong_chi, chi_tiet FROM public.ls_phieu_chi ORDER BY id DESC LIMIT 50", conn)
+        df_ls_chi = cached_read_sql("SELECT ma_phieu, ngay_chi, ten_ncc, tong_chi, chi_tiet FROM public.ls_phieu_chi ORDER BY id DESC LIMIT 50")
         if not df_ls_chi.empty:
             df_hien_thi = df_ls_chi.drop(columns=['chi_tiet'])
             df_hien_thi.columns = ["Mã Phiếu", "Ngày Chi", "Tên Nhà Cung Cấp", "Tổng Chi (VNĐ)"]
@@ -1960,18 +2073,20 @@ with tab4:
                     index=1
                 )
                 
-                pdf_re = generate_phieu_chi_pdf(row_data['ten_ncc'], chon_phieu, float(row_data['tong_chi']), row_data['ngay_chi'], df_chi_tiet)
+                need_img_ls = ("Ảnh" in loai_xuat_ls or "Cả" in loai_xuat_ls)
+                pdf_re, img_re = render_phieu_chi_reexport(
+                    row_data['ten_ncc'], chon_phieu, float(row_data['tong_chi']),
+                    row_data['ngay_chi'], row_data['chi_tiet'], need_img_ls
+                )
                 pdf_name_re = f"PhieuChi_{row_data['ten_ncc']}_{chon_phieu}.pdf"
                 
                 col_ls1, col_ls2 = st.columns(2)
                 if "PDF" in loai_xuat_ls or "Cả" in loai_xuat_ls:
                     with col_ls1:
                         st.download_button("📥 XUẤT LẠI FILE PDF", data=pdf_re, file_name=pdf_name_re, mime="application/pdf", type="primary", use_container_width=True)
-                if "Ảnh" in loai_xuat_ls or "Cả" in loai_xuat_ls:
-                    img_re = convert_pdf_to_png(pdf_re)
-                    if img_re:
-                        with col_ls2:
-                            st.download_button("🖼️ XUẤT LẠI FILE ẢNH", data=img_re, file_name=pdf_name_re.replace('.pdf','.png'), mime="image/png", type="primary", use_container_width=True)
+                if need_img_ls and img_re:
+                    with col_ls2:
+                        st.download_button("🖼️ XUẤT LẠI FILE ẢNH", data=img_re, file_name=pdf_name_re.replace('.pdf','.png'), mime="image/png", type="primary", use_container_width=True)
         else:
             st.info("Hệ thống chưa ghi nhận lịch sử thanh toán công nợ nào.")
     except Exception as e:
@@ -1985,7 +2100,7 @@ with tab5:
     st.markdown("Theo dõi danh sách các đơn hàng Dropship và hủy chuyển đơn (xóa) nếu thao tác sai.")
     
     try:
-        df_ls_chuyen = pd.read_sql("SELECT id, ngay_chuyen, ma_don, dai_ly_nhan, tong_tien_don, so_tien_ghi_no FROM public.ls_chuyen_don ORDER BY id DESC", conn)
+        df_ls_chuyen = cached_read_sql("SELECT id, ngay_chuyen, ma_don, dai_ly_nhan, tong_tien_don, so_tien_ghi_no FROM public.ls_chuyen_don ORDER BY id DESC")
         
         if not df_ls_chuyen.empty:
             df_hien_thi = df_ls_chuyen.copy()
@@ -2017,6 +2132,7 @@ with tab5:
                         c.execute("UPDATE public.don_hang SET trang_thai = 'Chờ xuất kho' WHERE ma_don = %s", (chon_don_xoa,))
                         
                         conn.commit()
+                        clear_data_cache()
                         st.success(f"✅ Đã hủy chuyển đơn {chon_don_xoa} thành công. Công nợ đã được hoàn tác.")
                         time.sleep(2)
                         st.rerun()
