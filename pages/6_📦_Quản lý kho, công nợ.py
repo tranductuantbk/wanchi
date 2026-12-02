@@ -163,6 +163,39 @@ def format_vn(value):
     try: return "{:,.0f}".format(value).replace(",", ".")
     except: return str(value)
 
+def lay_gia_tri_hop_le(record, keys, default=""):
+    """Lấy giá trị đầu tiên hợp lệ (không None/NaN/rỗng) theo danh sách key, hỗ trợ cả OEM và OME."""
+    for k in keys:
+        if k in record:
+            val = record[k]
+            if pd.notna(val) and str(val).strip() != "":
+                return val
+    lower_map = {str(k).strip().lower(): k for k in record.keys()}
+    for k in keys:
+        lk = k.strip().lower()
+        if lk in lower_map:
+            val = record[lower_map[lk]]
+            if pd.notna(val) and str(val).strip() != "":
+                return val
+    return default
+
+def parse_so_thuc(val, default=0.0):
+    """Chuyển đổi an toàn giá trị số từ JSON/DataFrame."""
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return default
+    if isinstance(val, (int, float)):
+        return float(val)
+    s = str(val).strip()
+    if not s:
+        return default
+    try:
+        return float(s)
+    except ValueError:
+        try:
+            return float(s.replace(",", ""))
+        except ValueError:
+            return default
+
 def don_dep_lich_su_chi():
     """Hàm tự động dọn dẹp, chỉ giữ lại 50 phiếu chi gần nhất"""
     try:
@@ -283,9 +316,9 @@ def generate_phieu_xuat_pdf(df_items, ma_don, ten_kh, conn):
     pdf.set_font(font_name, "", 10)
     c_pdf = conn.cursor()
     for i, row in df_items.iterrows():
-        ten = str(row.get('Tên Sản Phẩm', row.get('Tên Sản Phẩm OME', 'N/A')))
+        ten = str(lay_gia_tri_hop_le(row, ['Tên Sản Phẩm', 'Tên Sản Phẩm OEM', 'Tên Sản Phẩm OME'], 'N/A'))
         
-        sl_cai = float(row.get('Số Lượng Cái', row.get('Số Lượng', 0)))
+        sl_cai = parse_so_thuc(lay_gia_tri_hop_le(row, ['Số Lượng Cái', 'Số Lượng'], 0), 0.0)
         
         quy_cach = 1.0
         try:
@@ -1177,9 +1210,9 @@ with tab2:
                 thanh_tien_list = []
                 
                 for _, row in df_items.iterrows():
-                    ten_sp = row.get('Tên Sản Phẩm', row.get('Tên Sản Phẩm OME', ''))
+                    ten_sp = str(lay_gia_tri_hop_le(row, ['Tên Sản Phẩm', 'Tên Sản Phẩm OEM', 'Tên Sản Phẩm OME'], ''))
                     # Số lượng trong JSON gốc chính là Tổng Số Cái
-                    sl_cai = float(row.get('Số Lượng', 0))
+                    sl_cai = parse_so_thuc(lay_gia_tri_hop_le(row, ['Số Lượng'], 0), 0.0)
                     sl_cai_list.append(sl_cai)
                     
                     quy_cach = 1.0
@@ -1197,9 +1230,14 @@ with tab2:
                     sl_loc = sl_cai / quy_cach if quy_cach > 0 else 0
                     sl_loc_list.append(sl_loc)
                     
-                    # Lấy đơn giá đảm bảo quét trúng giá hàng OME nếu có
-                    val_gia = row.get('Đơn Giá OME', row.get('Đơn Giá', row.get('Giá', 0)))
-                    don_gia_goc = float(val_gia) if pd.notna(val_gia) and val_gia != "" else 0.0
+                    # Lấy đơn giá đảm bảo quét trúng giá hàng OEM/OME nếu có
+                    val_gia = lay_gia_tri_hop_le(row, ['Đơn Giá OEM', 'Đơn Giá OME', 'Đơn Giá', 'Giá'], 0)
+                    don_gia_goc = parse_so_thuc(val_gia, 0.0)
+                    if don_gia_goc == 0.0 and sl_cai > 0:
+                        val_tt_fallback = lay_gia_tri_hop_le(row, ['Thành Tiền OEM', 'Thành Tiền OME', 'Thành Tiền'], 0)
+                        tt_fallback = parse_so_thuc(val_tt_fallback, 0.0)
+                        if tt_fallback > 0:
+                            don_gia_goc = tt_fallback / sl_cai
                     
                     # Giữ nguyên đơn giá (không chia 0.95 nữa)
                     don_gia_moi = don_gia_goc
@@ -1213,6 +1251,8 @@ with tab2:
                     df_items['Đơn Giá'] = don_gia_list
                 if 'Giá' in df_items.columns:
                     df_items['Giá'] = don_gia_list
+                if 'Đơn Giá OEM' in df_items.columns:
+                    df_items['Đơn Giá OEM'] = don_gia_list
                 if 'Đơn Giá OME' in df_items.columns:
                     df_items['Đơn Giá OME'] = don_gia_list
                 df_items['Thành Tiền'] = thanh_tien_list
@@ -1231,13 +1271,17 @@ with tab2:
                     hide_index=True,
                     column_config={
                         "Tên Sản Phẩm": st.column_config.TextColumn(disabled=True),
+                        "Tên Sản Phẩm OEM": st.column_config.TextColumn(disabled=True),
                         "Tên Sản Phẩm OME": st.column_config.TextColumn(disabled=True),
                         "Số Lượng Lốc": st.column_config.NumberColumn("Số Lượng (Lốc)", disabled=True, format="%.2f"),
                         "Số Lượng Cái": st.column_config.NumberColumn("Số Lượng (Cái)", disabled=True, format="%.0f"),
                         "Đơn Giá": st.column_config.NumberColumn(disabled=True, format="%.0f"),
+                        "Đơn Giá OEM": st.column_config.NumberColumn(disabled=True, format="%.0f"),
                         "Đơn Giá OME": st.column_config.NumberColumn(disabled=True, format="%.0f"),
                         "Giá": st.column_config.NumberColumn(disabled=True, format="%.0f"),
                         "Thành Tiền": st.column_config.NumberColumn(disabled=True, format="%.0f"),
+                        "Thành Tiền OEM": st.column_config.NumberColumn(disabled=True, format="%.0f"),
+                        "Thành Tiền OME": st.column_config.NumberColumn(disabled=True, format="%.0f"),
                         "Ghi Chú": st.column_config.TextColumn(disabled=True),
                         "Số Bao": st.column_config.TextColumn("Số Bao (Nhập tay)")
                     }
@@ -1249,12 +1293,17 @@ with tab2:
                     with c_btn1:
                         if st.button("📦 XÁC NHẬN XUẤT KHO", type="primary", use_container_width=True):
                             for item in items:
-                                ten_sp = item.get('Tên Sản Phẩm', item.get('Tên Sản Phẩm OME'))
-                                sl = float(item.get('Số Lượng', 0)) # Đây là số lượng cái cần trừ kho
+                                ten_sp = str(lay_gia_tri_hop_le(item, ['Tên Sản Phẩm', 'Tên Sản Phẩm OEM', 'Tên Sản Phẩm OME'], ''))
+                                sl = parse_so_thuc(lay_gia_tri_hop_le(item, ['Số Lượng'], 0), 0.0) # Đây là số lượng cái cần trừ kho
                                 
-                                # CẬP NHẬT: Lấy đơn giá quét trúng giá hàng OME
-                                val_gia_sp = item.get('Đơn Giá OME', item.get('Đơn Giá', item.get('Giá', 0)))
-                                don_gia_sp = float(val_gia_sp) if val_gia_sp != "" else 0.0
+                                # CẬP NHẬT: Lấy đơn giá quét trúng giá hàng OEM/OME
+                                val_gia_sp = lay_gia_tri_hop_le(item, ['Đơn Giá OEM', 'Đơn Giá OME', 'Đơn Giá', 'Giá'], 0)
+                                don_gia_sp = parse_so_thuc(val_gia_sp, 0.0)
+                                if don_gia_sp == 0.0 and sl > 0:
+                                    val_tt_sp = lay_gia_tri_hop_le(item, ['Thành Tiền OEM', 'Thành Tiền OME', 'Thành Tiền'], 0)
+                                    tt_sp_fallback = parse_so_thuc(val_tt_sp, 0.0)
+                                    if tt_sp_fallback > 0:
+                                        don_gia_sp = tt_sp_fallback / sl
                                 
                                 thanh_tien_sp = sl * don_gia_sp
                                 # Phân loại Doanh Thu hay Công Nợ ngay lúc lưu
@@ -1301,8 +1350,8 @@ with tab2:
                     with c_btn_thu:
                         if st.button("🔄 THU HỒI ĐƠN (Trả hàng)", use_container_width=True):
                             for item in items:
-                                ten_sp = item.get('Tên Sản Phẩm', item.get('Tên Sản Phẩm OME'))
-                                sl = float(item.get('Số Lượng', 0))
+                                ten_sp = str(lay_gia_tri_hop_le(item, ['Tên Sản Phẩm', 'Tên Sản Phẩm OEM', 'Tên Sản Phẩm OME'], ''))
+                                sl = parse_so_thuc(lay_gia_tri_hop_le(item, ['Số Lượng'], 0), 0.0)
                                 c.execute("UPDATE public.dm_san_pham SET ton_kho = ton_kho + %s WHERE ten_sp = %s", (sl, ten_sp))
                                 c.execute("UPDATE public.dm_san_pham_ome SET ton_kho = ton_kho + %s WHERE ten_sp = %s", (sl, ten_sp))
                                 c.execute("INSERT INTO public.ls_nhap_xuat_kho (ngay_thao_tac, loai_thao_tac, ten_nl, so_luong, ghi_chu, khach_hang) VALUES (%s, 'Thu hồi đơn', %s, %s, %s, %s)", (lay_gio_vn().strftime("%d/%m/%Y %H:%M"), ten_sp, sl, f"Thu hồi đơn {ma_don_chon}", don_info['ten_kh']))
@@ -1385,19 +1434,22 @@ with tab2:
                 
                 st.write("**Chi tiết hàng hóa trong đơn gốc:**")
                 df_items = pd.DataFrame(items)
-                cols_to_show = [c for c in ['Tên Sản Phẩm', 'Tên Sản Phẩm OME', 'Số Lượng', 'Đơn Giá', 'Đơn Giá OME', 'Thành Tiền', 'Thành Tiền OME'] if c in df_items.columns]
+                cols_to_show = [c for c in ['Tên Sản Phẩm', 'Tên Sản Phẩm OEM', 'Tên Sản Phẩm OME', 'Số Lượng', 'Đơn Giá', 'Đơn Giá OEM', 'Đơn Giá OME', 'Thành Tiền', 'Thành Tiền OEM', 'Thành Tiền OME'] if c in df_items.columns]
                 st.dataframe(df_items[cols_to_show], use_container_width=True, hide_index=True)
 
                 # Tính trước giá trị đơn và vốn đại lý để hiển thị xem trước theo hình thức thu
                 tong_tien_don = 0.0
                 tong_tien_gia_dl = 0.0
                 for item in items:
-                    ten_sp = item.get('Tên Sản Phẩm', item.get('Tên Sản Phẩm OME', ''))
-                    sl = float(item.get('Số Lượng', 0))
+                    ten_sp = str(lay_gia_tri_hop_le(item, ['Tên Sản Phẩm', 'Tên Sản Phẩm OEM', 'Tên Sản Phẩm OME'], ''))
+                    sl = parse_so_thuc(lay_gia_tri_hop_le(item, ['Số Lượng'], 0), 0.0)
 
-                    # CẬP NHẬT: Lấy thành tiền quét trúng giá hàng OME
-                    val_thanh_tien = item.get('Thành Tiền OME', item.get('Thành Tiền', 0))
-                    thanh_tien_sp = float(val_thanh_tien) if val_thanh_tien not in (None, "") and pd.notna(val_thanh_tien) else 0.0
+                    # CẬP NHẬT: Lấy thành tiền quét trúng giá hàng OEM/OME
+                    val_thanh_tien = lay_gia_tri_hop_le(item, ['Thành Tiền OEM', 'Thành Tiền OME', 'Thành Tiền'], 0)
+                    thanh_tien_sp = parse_so_thuc(val_thanh_tien, 0.0)
+                    if thanh_tien_sp == 0.0 and sl > 0:
+                        val_gia_cd = lay_gia_tri_hop_le(item, ['Đơn Giá OEM', 'Đơn Giá OME', 'Đơn Giá', 'Giá'], 0)
+                        thanh_tien_sp = parse_so_thuc(val_gia_cd, 0.0) * sl
                     tong_tien_don += thanh_tien_sp
 
                     # Tra cứu giá đại lý từ database
