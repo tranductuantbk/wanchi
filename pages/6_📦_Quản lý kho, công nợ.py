@@ -1388,52 +1388,82 @@ with tab2:
                 cols_to_show = [c for c in ['Tên Sản Phẩm', 'Tên Sản Phẩm OME', 'Số Lượng', 'Đơn Giá', 'Đơn Giá OME', 'Thành Tiền', 'Thành Tiền OME'] if c in df_items.columns]
                 st.dataframe(df_items[cols_to_show], use_container_width=True, hide_index=True)
 
+                # Tính trước giá trị đơn và vốn đại lý để hiển thị xem trước theo hình thức thu
+                tong_tien_don = 0.0
+                tong_tien_gia_dl = 0.0
+                for item in items:
+                    ten_sp = item.get('Tên Sản Phẩm', item.get('Tên Sản Phẩm OME', ''))
+                    sl = float(item.get('Số Lượng', 0))
+
+                    # CẬP NHẬT: Lấy thành tiền quét trúng giá hàng OME
+                    val_thanh_tien = item.get('Thành Tiền OME', item.get('Thành Tiền', 0))
+                    thanh_tien_sp = float(val_thanh_tien) if val_thanh_tien not in (None, "") and pd.notna(val_thanh_tien) else 0.0
+                    tong_tien_don += thanh_tien_sp
+
+                    # Tra cứu giá đại lý từ database
+                    gia_dl_sp = 0.0
+                    try:
+                        # Thử tìm trong bảng sản phẩm chuẩn
+                        c.execute("SELECT gia_dai_ly FROM public.dm_san_pham WHERE ten_sp = %s", (ten_sp,))
+                        res = c.fetchone()
+                        if res and res[0]:
+                            gia_dl_sp = float(res[0])
+                        else:
+                            # Thử tìm trong bảng OME
+                            c.execute("SELECT gia_dai_ly FROM public.dm_san_pham_ome WHERE ten_sp = %s", (ten_sp,))
+                            res2 = c.fetchone()
+                            if res2 and res2[0]:
+                                gia_dl_sp = float(res2[0])
+                    except Exception:
+                        pass
+
+                    tong_tien_gia_dl += (gia_dl_sp * sl)
+
+                hinh_thuc_thu = st.radio(
+                    "💵 Hình thức thu tiền:",
+                    ["Wanchi thu", "Đại lý thu"],
+                    index=0,
+                    horizontal=True,
+                    key="radio_hinh_thuc_thu_chuyen_don"
+                )
+
+                if hinh_thuc_thu == "Wanchi thu":
+                    tien_can_tru_du_kien = tong_tien_gia_dl + (tong_tien_don * 0.2)
+                    st.info(
+                        f"📌 **Wanchi thu (Mặc định):** Vốn đại lý ({format_vn(tong_tien_gia_dl)} đ) + 20% đơn hàng ({format_vn(tong_tien_don * 0.2)} đ) "
+                        f"= **{format_vn(tien_can_tru_du_kien)} đ** → Ghi nhận **-{format_vn(tien_can_tru_du_kien)} đ** để cấn trừ vào tổng công nợ của đại lý."
+                    )
+                else:
+                    so_tien_no_du_kien = tong_tien_don - ((tong_tien_don * 0.2) + tong_tien_gia_dl)
+                    st.info(
+                        f"📌 **Đại lý thu:** Tiền đơn ({format_vn(tong_tien_don)} đ) - [20% đơn hàng ({format_vn(tong_tien_don * 0.2)} đ) + Vốn đại lý ({format_vn(tong_tien_gia_dl)} đ)] "
+                        f"= **{format_vn(so_tien_no_du_kien)} đ** → Cộng vào tổng công nợ của đại lý."
+                    )
+
                 if st.button("🚀 XÁC NHẬN CHUYỂN ĐƠN & GHI CÔNG NỢ", type="primary", use_container_width=True):
                     if ten_dai_ly_chot == "-- Chọn Đại Lý --" or not ten_dai_ly_chot:
                         st.error("⚠️ Vui lòng chọn hoặc nhập tên Đại lý nhận chuyển đơn!")
                     else:
                         with st.spinner("⏳ Đang xử lý bóc tách và tính toán công nợ..."):
-                            tong_tien_don = 0
-                            tong_tien_gia_dl = 0
-                            
-                            for item in items:
-                                ten_sp = item.get('Tên Sản Phẩm', item.get('Tên Sản Phẩm OME', ''))
-                                sl = float(item.get('Số Lượng', 0))
-                                
-                                # CẬP NHẬT: Lấy thành tiền quét trúng giá hàng OME
-                                val_thanh_tien = item.get('Thành Tiền OME', item.get('Thành Tiền', 0))
-                                thanh_tien_sp = float(val_thanh_tien) if val_thanh_tien != "" else 0.0
-                                tong_tien_don += thanh_tien_sp
-                                
-                                # Tra cứu giá đại lý từ database
-                                gia_dl_sp = 0
-                                try:
-                                    # Thử tìm trong bảng sản phẩm chuẩn
-                                    c.execute("SELECT gia_dai_ly FROM public.dm_san_pham WHERE ten_sp = %s", (ten_sp,))
-                                    res = c.fetchone()
-                                    if res and res[0]: 
-                                        gia_dl_sp = float(res[0])
-                                    else:
-                                        # Thử tìm trong bảng OME
-                                        c.execute("SELECT gia_dai_ly FROM public.dm_san_pham_ome WHERE ten_sp = %s", (ten_sp,))
-                                        res2 = c.fetchone()
-                                        if res2 and res2[0]: 
-                                            gia_dl_sp = float(res2[0])
-                                except Exception:
-                                    pass 
-                                    
-                                tong_tien_gia_dl += (gia_dl_sp * sl)
-                                
-                            # CÔNG THỨC: Tiền đơn - (20% Tiền đơn + Tổng tiền theo giá đại lý)
-                            so_tien_ghi_no = tong_tien_don - ((tong_tien_don * 0.2) + tong_tien_gia_dl)
                             ngay_thao_tac = lay_gio_vn().strftime("%d/%m/%Y %H:%M")
+
+                            if hinh_thuc_thu == "Wanchi thu":
+                                # CÔNG THỨC WANCHI THU: Vốn đại lý + 20% đơn hàng, ghi âm để cấn trừ vào tổng công nợ đại lý
+                                tien_can_tru = tong_tien_gia_dl + (tong_tien_don * 0.2)
+                                so_tien_ghi_no = -tien_can_tru
+                                ten_giao_dich = f"Chuyển giao đơn {ma_don_chon} (Wanchi thu)"
+                                ghi_chu_chuyen = f"Chuyển đơn {ma_don_chon} - Wanchi thu (Tiền đơn: {format_vn(tong_tien_don)} | Vốn ĐL: {format_vn(tong_tien_gia_dl)} + 20%: {format_vn(tong_tien_don*0.2)} | Cấn trừ công nợ)"
+                            else:
+                                # CÔNG THỨC CŨ (ĐẠI LÝ THU): Tiền đơn - (20% Tiền đơn + Tổng tiền theo giá đại lý)
+                                so_tien_ghi_no = tong_tien_don - ((tong_tien_don * 0.2) + tong_tien_gia_dl)
+                                ten_giao_dich = f"Chuyển giao đơn {ma_don_chon} (Đại lý thu)"
+                                ghi_chu_chuyen = f"Chuyển đơn {ma_don_chon} - Đại lý thu (Tiền đơn: {format_vn(tong_tien_don)} | Trừ 20%: {format_vn(tong_tien_don*0.2)} | Tiền vốn ĐL: {format_vn(tong_tien_gia_dl)})"
                             
                             # 1. Ghi nhận vào công nợ chung
-                            ghi_chu_chuyen = f"Chuyển đơn {ma_don_chon} (Tiền đơn: {format_vn(tong_tien_don)} | Trừ 20%: {format_vn(tong_tien_don*0.2)} | Tiền vốn ĐL: {format_vn(tong_tien_gia_dl)})"
                             c.execute("""INSERT INTO public.ls_nhap_xuat_kho 
                                          (ngay_thao_tac, loai_thao_tac, ten_nl, so_luong, don_gia, thanh_tien, ghi_chu, khach_hang, trang_thai_tt) 
                                          VALUES (%s, 'Xuất Bán', %s, %s, %s, %s, %s, %s, %s)""", 
-                                      (ngay_thao_tac, f"Chuyển giao đơn {ma_don_chon}", 1, so_tien_ghi_no, so_tien_ghi_no, ghi_chu_chuyen, ten_dai_ly_chot, 'Chưa thanh toán'))
+                                      (ngay_thao_tac, ten_giao_dich, 1, so_tien_ghi_no, so_tien_ghi_no, ghi_chu_chuyen, ten_dai_ly_chot, 'Chưa thanh toán'))
                             
                             # 2. Ghi nhận vào bảng riêng quản lý lịch sử chuyển đơn
                             c.execute("""INSERT INTO public.ls_chuyen_don (ngay_chuyen, ma_don, dai_ly_nhan, tong_tien_don, so_tien_ghi_no) 
@@ -1446,8 +1476,11 @@ with tab2:
                             conn.commit()
                             don_dep_lich_su_chuyen_don() # Chỉ giữ 50 đơn gần nhất
                             
-                            st.success(f"✅ Đã chuyển đơn thành công cho đại lý {ten_dai_ly_chot}!")
-                            st.success(f"💰 Đã tính và cộng khoản công nợ: {format_vn(so_tien_ghi_no)} VNĐ vào tài khoản đại lý.")
+                            st.success(f"✅ Đã chuyển đơn thành công cho đại lý {ten_dai_ly_chot} ({hinh_thuc_thu})!")
+                            if hinh_thuc_thu == "Wanchi thu":
+                                st.success(f"💰 Đã ghi nhận cấn trừ công nợ: {format_vn(so_tien_ghi_no)} VNĐ vào tổng công nợ của đại lý.")
+                            else:
+                                st.success(f"💰 Đã tính và cộng khoản công nợ: {format_vn(so_tien_ghi_no)} VNĐ vào tài khoản đại lý.")
                             time.sleep(3)
                             st.rerun()
             else:
@@ -1799,7 +1832,11 @@ with tab_kh:
                                 st.error(f"⚠️ Số tiền cấn trừ lớn hơn tổng nợ của các đơn ({format_vn(tong_tien_no_don_hang)} đ). Vui lòng nhập lại!")
                             else:
                                 tien_dang_thu = so_tien_thu
-                                for _, row in df_hien_thi_kh.iterrows():
+                                df_can_tru_order = pd.concat([
+                                    df_hien_thi_kh[df_hien_thi_kh['tien_con_no'] < 0],
+                                    df_hien_thi_kh[df_hien_thi_kh['tien_con_no'] >= 0]
+                                ])
+                                for _, row in df_can_tru_order.iterrows():
                                     if tien_dang_thu <= 0:
                                         break
                                     
