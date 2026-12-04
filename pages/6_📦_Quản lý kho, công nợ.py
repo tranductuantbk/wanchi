@@ -220,6 +220,37 @@ def don_dep_lich_su_chuyen_don():
     except: 
         conn.rollback()
 
+def trich_xuat_ma_don_chuyen(ten_nl, ghi_chu):
+    """Trích xuất mã đơn chuyển đại lý từ tên giao dịch hoặc ghi chú trong ls_nhap_xuat_kho."""
+    ten = str(ten_nl or "").strip()
+    note = str(ghi_chu or "").strip()
+    if ten.startswith("Chuyển giao đơn "):
+        phan_sau = ten[len("Chuyển giao đơn "):]
+        return phan_sau.split(" (", 1)[0].strip() if " (" in phan_sau else phan_sau.strip()
+    if note.startswith("Chuyển đơn "):
+        phan_sau = note[len("Chuyển đơn "):]
+        return phan_sau.split(" - ", 1)[0].strip() if " - " in phan_sau else phan_sau.strip()
+    return None
+
+def xoa_chuyen_don_theo_danh_sach(danh_sach_ma_don):
+    """Gạch bỏ các đơn chuyển đại lý đã thanh toán khỏi bảng ls_chuyen_don."""
+    unique_codes = list({str(m).strip() for m in danh_sach_ma_don if m and str(m).strip()})
+    if unique_codes:
+        c.execute("DELETE FROM public.ls_chuyen_don WHERE ma_don = ANY(%s)", (unique_codes,))
+    return unique_codes
+
+def dong_bo_chuyen_don_da_thu():
+    """Đồng bộ gạch bỏ các đơn chuyển đại lý đã được thanh toán/gạch nợ khỏi ls_chuyen_don."""
+    c.execute("""SELECT ten_nl, ghi_chu FROM public.ls_nhap_xuat_kho
+                 WHERE loai_thao_tac = 'Xuất Bán'
+                   AND trang_thai_tt = 'Đã thanh toán'
+                   AND (ten_nl LIKE 'Chuyển giao đơn %' OR ghi_chu LIKE 'Chuyển đơn %')""")
+    da_thu_rows = c.fetchall()
+    ma_don_da_thu = [trich_xuat_ma_don_chuyen(r[0], r[1]) for r in da_thu_rows]
+    removed = xoa_chuyen_don_theo_danh_sach(ma_don_da_thu)
+    if removed:
+        conn.commit()
+
 def don_dep_lich_su_don_nhap():
     """Hàm tự động dọn dẹp, chỉ giữ lại 10 đơn nhập hàng gần nhất"""
     try:
@@ -1888,6 +1919,7 @@ with tab_kh:
                                     df_hien_thi_kh[df_hien_thi_kh['tien_con_no'] < 0],
                                     df_hien_thi_kh[df_hien_thi_kh['tien_con_no'] >= 0]
                                 ])
+                                ma_don_chuyen_da_thu = []
                                 for _, row in df_can_tru_order.iterrows():
                                     if tien_dang_thu <= 0:
                                         break
@@ -1896,6 +1928,9 @@ with tab_kh:
                                     if tien_dang_thu >= tien_con_no_don_nay:
                                         c.execute("UPDATE public.ls_nhap_xuat_kho SET tien_da_thu = thanh_tien, trang_thai_tt = 'Đã thanh toán' WHERE id = %s", (row['id'],))
                                         tien_dang_thu -= tien_con_no_don_nay
+                                        ma_don_chuyen = trich_xuat_ma_don_chuyen(row.get('ten_nl'), row.get('ghi_chu'))
+                                        if ma_don_chuyen:
+                                            ma_don_chuyen_da_thu.append(ma_don_chuyen)
                                     else:
                                         c.execute("UPDATE public.ls_nhap_xuat_kho SET tien_da_thu = tien_da_thu + %s WHERE id = %s", (tien_dang_thu, row['id']))
                                         tien_dang_thu = 0
@@ -1909,8 +1944,11 @@ with tab_kh:
                                                  VALUES (%s, 'Thu Tiền', %s, %s, 'Sử dụng tiền dư để cấn trừ vào đơn', 'Chưa cấn trừ')""", 
                                               (ngay_tt_str, kh_chon, -tien_tru_vao_du))
                                 
+                                da_xoa_chuyen_don = xoa_chuyen_don_theo_danh_sach(ma_don_chuyen_da_thu)
                                 conn.commit()
                                 st.success(f"✅ Đã cấn trừ thành công {format_vn(so_tien_thu)} VNĐ vào công nợ đơn hàng của {kh_chon}!")
+                                if da_xoa_chuyen_don:
+                                    st.info(f"🔄 Đã tự động gạch bỏ {len(da_xoa_chuyen_don)} đơn ({', '.join(da_xoa_chuyen_don)}) khỏi tab Quản lý đơn đã chuyển.")
                                 time.sleep(2.5); st.rerun()
                         else:
                             st.warning("Vui lòng nhập số tiền lớn hơn 0.")
@@ -1960,9 +1998,17 @@ with tab_kh:
                                          (ngay_thao_tac, loai_thao_tac, khach_hang, tien_da_thu, ghi_chu, trang_thai_tt) 
                                          VALUES (%s, 'Thu Tiền', %s, %s, 'Sử dụng tiền dư để gạch nợ thủ công', 'Chưa cấn trừ')""", 
                                       (lay_gio_vn().strftime("%d/%m/%Y"), kh_chon, -tien_tru_vao_du))
+                        
+                        ma_don_chuyen_da_thu = [
+                            trich_xuat_ma_don_chuyen(r["Sản Phẩm"], r["Ghi Chú"])
+                            for _, r in selected_kh_rows.iterrows()
+                        ]
+                        da_xoa_chuyen_don = xoa_chuyen_don_theo_danh_sach(ma_don_chuyen_da_thu)
                                       
                         conn.commit()
                         st.success("✅ Đã gạch nợ thành công!")
+                        if da_xoa_chuyen_don:
+                            st.info(f"🔄 Đã tự động gạch bỏ {len(da_xoa_chuyen_don)} đơn ({', '.join(da_xoa_chuyen_don)}) khỏi tab Quản lý đơn đã chuyển.")
                         time.sleep(1.5); st.rerun()
         else:
             st.success("✅ Tuyệt vời! Hiện tại không có Khách hàng hoặc Đại lý nào nợ tiền.")
@@ -2074,6 +2120,7 @@ with tab5:
     st.markdown("Theo dõi danh sách các đơn hàng Dropship và hủy chuyển đơn (xóa) nếu thao tác sai.")
     
     try:
+        dong_bo_chuyen_don_da_thu()
         df_ls_chuyen = pd.read_sql("SELECT id, ngay_chuyen, ma_don, dai_ly_nhan, tong_tien_don, so_tien_ghi_no FROM public.ls_chuyen_don ORDER BY id DESC", conn)
         
         if not df_ls_chuyen.empty:
