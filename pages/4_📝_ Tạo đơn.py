@@ -796,7 +796,7 @@ with tab4:
 
                     st.markdown("---")
                     col_hdr1, col_hdr2 = st.columns([4, 1])
-                    col_hdr1.subheader(f"✏️ Đang Chỉnh Sửa Hóa Đơn: {ma_don_sua} — Khách: {row_edit['ten_kh']}")
+                    col_hdr1.subheader(f"✏️ Đang Chỉnh Sửa Đơn Hàng: {ma_don_sua} — Khách: {row_edit['ten_kh']}")
                     col_hdr2.button("❌ Đóng trình sửa", use_container_width=True, key="btn_close_edit_his", on_click=dong_trinh_sua_don)
 
                     st.info("💡 Bạn có thể sửa trực tiếp **Số Lượng**, **Đơn Giá**, tích **Xóa** sản phẩm cũ trong bảng dưới, hoặc **thêm sản phẩm mới** vào đơn.")
@@ -993,14 +993,14 @@ with tab4:
                                 st.download_button("🖼️ TẢI ẢNH HÓA ĐƠN ĐÃ SỬA", data=st.session_state['img_don_sua'], file_name=img_name_sua, mime="image/png", type="primary", use_container_width=True)
 
             st.markdown("---")
-            st.subheader("🖨️ Tải Lại Hóa Đơn Cũ")
+            st.subheader("🖨️ Tải Lại Đơn Hàng Cũ")
             options = ["-- Chọn đơn hàng --"] + df_his['ma_don'].tolist()
             chon_don = st.selectbox("🔍 Chọn Mã Đơn để tải lại:", options)
             
             if chon_don != "-- Chọn đơn hàng --":
                 row_data = df_his[df_his['ma_don'] == chon_don].iloc[0]
                 st.button(
-                    f"✏️ Chỉnh Sửa Hóa Đơn {chon_don}",
+                    f"✏️ Chỉnh Sửa Đơn Hàng {chon_don}",
                     key=f"btn_edit_from_reprint_{chon_don}",
                     on_click=mo_trinh_sua_don,
                     args=(chon_don, row_data['chi_tiet'], "reprint")
