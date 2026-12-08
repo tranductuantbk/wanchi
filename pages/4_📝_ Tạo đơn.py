@@ -752,19 +752,24 @@ with tab4:
                 if st.button("🚨 XÓA CÁC ĐƠN ĐÃ CHỌN", type="primary", use_container_width=True):
                     ma_don_list = selected_to_delete["ma_don"].tolist()
                     try:
-                        if len(ma_don_list) == 1:
-                            c.execute("DELETE FROM don_hang WHERE ma_don = %s", (ma_don_list[0],))
+                        c.execute("SELECT ma_don FROM don_hang WHERE ma_don = ANY(%s) AND trang_thai = 'Đã xuất kho'", (ma_don_list,))
+                        da_xuat_rows = [r[0] for r in c.fetchall()]
+                        if da_xuat_rows:
+                            st.error(f"⚠️ Không thể xóa đơn đã xuất kho ({', '.join(da_xuat_rows)}). Vui lòng vào trang Quản lý kho → Thu hồi đơn trước khi xóa để không làm lệch tồn kho!")
                         else:
-                            c.execute(f"DELETE FROM don_hang WHERE ma_don IN {tuple(ma_don_list)}")
-                        conn.commit()
-                        load_don_hang.clear()
-                        if st.session_state.get('editing_ma_don') in ma_don_list:
-                            dong_trinh_sua_don()
-                        else:
-                            st.session_state['his_editor_ver'] += 1
-                        st.success("✅ Đã xóa thành công các đơn hàng được chọn khỏi lịch sử!")
-                        time.sleep(1.0)
-                        st.rerun()
+                            if len(ma_don_list) == 1:
+                                c.execute("DELETE FROM don_hang WHERE ma_don = %s", (ma_don_list[0],))
+                            else:
+                                c.execute(f"DELETE FROM don_hang WHERE ma_don IN {tuple(ma_don_list)}")
+                            conn.commit()
+                            load_don_hang.clear()
+                            if st.session_state.get('editing_ma_don') in ma_don_list:
+                                dong_trinh_sua_don()
+                            else:
+                                st.session_state['his_editor_ver'] += 1
+                            st.success("✅ Đã xóa thành công các đơn hàng được chọn khỏi lịch sử!")
+                            time.sleep(1.0)
+                            st.rerun()
                     except Exception as e:
                         conn.rollback()
                         st.error(f"⚠️ Lỗi xóa dữ liệu: {e}")
@@ -943,7 +948,11 @@ with tab4:
                     co_xuat_hd_sua = st.checkbox("✅ In ghi chú xuất hóa đơn (TK HKD) trên file xuất lại", key=f"cb_in_hd_sua_{ma_don_sua}")
 
                     if st.button("💾 LƯU THAY ĐỔI HÓA ĐƠN & CẬP NHẬT FILE", type="primary", use_container_width=True, key=f"btn_save_edit_{ma_don_sua}"):
-                        if edited_items_df.empty:
+                        c.execute("SELECT trang_thai FROM don_hang WHERE ma_don = %s", (ma_don_sua,))
+                        tt_db = c.fetchone()
+                        if tt_db and tt_db[0] == 'Đã xuất kho':
+                            st.error(f"⚠️ Đơn hàng **{ma_don_sua}** đã xuất kho! Vui lòng vào trang Quản lý kho → Thu hồi đơn trước khi chỉnh sửa để không làm lệch tồn kho.")
+                        elif edited_items_df.empty:
                             st.error("⚠️ Hóa đơn phải có ít nhất 1 sản phẩm! Nếu muốn hủy đơn, vui lòng dùng nút Xóa ở bảng trên.")
                         else:
                             df_final_edit = edited_items_df.drop(columns=['Xóa']).copy()
