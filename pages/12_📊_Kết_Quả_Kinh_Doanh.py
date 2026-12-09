@@ -1,8 +1,12 @@
 import streamlit as st
 import pandas as pd
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 import time
 from db_utils import get_connection, check_password
+
+VN_TZ = timezone(timedelta(hours=7))
+def lay_gio_vn():
+    return datetime.now(VN_TZ)
 
 st.set_page_config(page_title="Kết Quả Kinh Doanh", page_icon="📊", layout="wide")
 
@@ -46,34 +50,52 @@ if st.button("🔒 Khóa Lại Báo Cáo", key="lock_baocao"):
     st.rerun()
 
 conn = get_connection()
+if conn.closed != 0:
+    st.cache_resource.clear()
+    conn = get_connection()
 c = conn.cursor()
 
 # ==========================================
-# KHỞI TẠO BẢNG CHI PHÍ TỰ NHẬP
+# KHỞI TẠO & NÂNG CẤP BẢNG THU CHI PHÁT SINH
 # ==========================================
 try:
     c.execute('''CREATE TABLE IF NOT EXISTS chi_phi_khac (
                     id SERIAL PRIMARY KEY,
                     ngay TEXT,
                     dien_giai TEXT,
-                    so_tien REAL,
-                    tru_tk_hkd BOOLEAN DEFAULT FALSE
+                    so_tien DOUBLE PRECISION,
+                    tru_tk_hkd BOOLEAN DEFAULT FALSE,
+                    loai_gd TEXT
                 )''')
     conn.commit()
-except Exception as e:
+except Exception:
     conn.rollback()
 
-# Tự động nâng cấp cột tru_tk_hkd nếu bảng cũ chưa có
+# Tự động nâng cấp cột tru_tk_hkd, loai_gd và kiểu dữ liệu so_tien (giữ nguyên toàn bộ dữ liệu cũ)
+for alter_sql in [
+    "ALTER TABLE chi_phi_khac ADD COLUMN IF NOT EXISTS tru_tk_hkd BOOLEAN DEFAULT FALSE",
+    "ALTER TABLE chi_phi_khac ADD COLUMN IF NOT EXISTS loai_gd TEXT",
+]:
+    try:
+        c.execute(alter_sql)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+
 try:
-    c.execute("ALTER TABLE chi_phi_khac ADD COLUMN tru_tk_hkd BOOLEAN DEFAULT FALSE")
-    conn.commit()
-except:
+    c.execute("""SELECT data_type FROM information_schema.columns
+                 WHERE table_schema = 'public' AND table_name = 'chi_phi_khac' AND column_name = 'so_tien'""")
+    col_info = c.fetchone()
+    if col_info and str(col_info[0]).lower() == 'real':
+        c.execute("ALTER TABLE public.chi_phi_khac ALTER COLUMN so_tien TYPE DOUBLE PRECISION")
+        conn.commit()
+except Exception:
     conn.rollback()
 
 # ==========================================
 # GIAO DIỆN CHỌN THÁNG (ĐỊNH DẠNG THÁNG/NĂM)
 # ==========================================
-today = date.today()
+today = lay_gio_vn().date()
 list_months_display = []
 
 # Tạo danh sách 12 tháng (Tháng hiện tại và 11 tháng trước đó)
@@ -104,6 +126,7 @@ gia_von = 0.0
 thanh_toan_ncc = 0.0
 chi_phi_tu_nhap = 0.0
 chi_phi_tu_nhap_hkd = 0.0
+nap_tk_hkd = 0.0
 
 # 1. DOANH SỐ (CHỈ LẤY ĐƠN ĐÃ XUẤT KHO VÀ ĐÃ THANH TOÁN)
 try:
@@ -144,20 +167,32 @@ try:
 except Exception as e:
     pass
 
-# 4. CHI PHÍ TỰ NHẬP (Chỉ lấy các khoản KHÔNG chọn chi từ TK HKD)
+# 4. THU CHI PHÁT SINH (Tương thích ngược với toàn bộ dữ liệu cũ)
+# Quy ước phân loại chuẩn:
+# - 'Nạp TK HKD'        : Cộng trực tiếp vào TK HKD hiện có (không tính vào Doanh số / Lợi nhuận)
+# - 'Chi TK HKD'        : Trừ trực tiếp vào TK HKD hiện có (không tính vào Chi phí phát sinh / Lợi nhuận)
+# - 'Chi phí phát sinh' : Ghi nhận vào Chi phí phát sinh & trừ vào Lợi nhuận tháng
+df_tc_thang = pd.DataFrame(columns=['id', 'ngay', 'dien_giai', 'so_tien', 'phan_loai'])
 try:
-    c.execute("SELECT SUM(so_tien) FROM public.chi_phi_khac WHERE ngay LIKE %s AND COALESCE(tru_tk_hkd, FALSE) = FALSE", (pattern_thang_iso,))
-    res_cp = c.fetchone()[0]
-    chi_phi_tu_nhap = float(res_cp) if res_cp else 0.0
-except:
-    pass
-
-# 4B. CHI PHÍ CHI TỪ TK HKD (Chỉ trừ vào TK HKD, không ghi nhận vào Chi Phí Phát Sinh Tự Nhập)
-try:
-    c.execute("SELECT SUM(so_tien) FROM public.chi_phi_khac WHERE ngay LIKE %s AND COALESCE(tru_tk_hkd, FALSE) = TRUE", (pattern_thang_iso,))
-    res_cp_hkd = c.fetchone()[0]
-    chi_phi_tu_nhap_hkd = float(res_cp_hkd) if res_cp_hkd else 0.0
-except:
+    df_tc_thang = pd.read_sql(
+        """SELECT id, ngay, dien_giai, so_tien,
+                  CASE
+                      WHEN COALESCE(loai_gd, '') = 'Nạp TK HKD' THEN 'Nạp TK HKD'
+                      WHEN COALESCE(loai_gd, '') = 'Chi TK HKD' OR COALESCE(tru_tk_hkd, FALSE) = TRUE THEN 'Chi TK HKD'
+                      ELSE 'Chi phí phát sinh'
+                  END AS phan_loai
+           FROM public.chi_phi_khac
+           WHERE ngay LIKE %s
+           ORDER BY ngay DESC, id DESC""",
+        conn,
+        params=(pattern_thang_iso,)
+    )
+    if not df_tc_thang.empty:
+        df_tc_thang['so_tien'] = pd.to_numeric(df_tc_thang['so_tien'], errors='coerce').fillna(0.0)
+        chi_phi_tu_nhap = float(df_tc_thang[df_tc_thang['phan_loai'] == 'Chi phí phát sinh']['so_tien'].sum())
+        chi_phi_tu_nhap_hkd = float(df_tc_thang[df_tc_thang['phan_loai'] == 'Chi TK HKD']['so_tien'].sum())
+        nap_tk_hkd = float(df_tc_thang[df_tc_thang['phan_loai'] == 'Nạp TK HKD']['so_tien'].sum())
+except Exception:
     pass
 
 # ==========================================
@@ -167,8 +202,8 @@ except:
 loi_nhuan_gop = doanh_so - gia_von
 loi_nhuan_thang = loi_nhuan_gop - thanh_toan_ncc - chi_phi_tu_nhap
 
-# TÍNH TK HKD HIỆN CÓ (Trừ thanh toán NCC và các khoản chọn chi từ TK HKD)
-tk_hkd_hien_co = doanh_so - thanh_toan_ncc - chi_phi_tu_nhap_hkd
+# TÍNH TK HKD HIỆN CÓ (Doanh số + Nạp thêm vào TK HKD - Thanh toán NCC - Chi từ TK HKD)
+tk_hkd_hien_co = doanh_so + nap_tk_hkd - thanh_toan_ncc - chi_phi_tu_nhap_hkd
 
 # ==========================================
 # HIỂN THỊ METRICS KẾT QUẢ KINH DOANH
@@ -177,60 +212,179 @@ st.markdown("---")
 st.markdown(f"### 📈 BÁO CÁO LỢI NHUẬN KINH DOANH - {thang_chon_display}")
 st.caption("*(Đánh giá hiệu quả kinh doanh dựa trên Tổng lượng hàng đã xuất, không tính công nợ)*")
 
-# THAY ĐỔI YÊU CẦU: Hiển thị 5 cột
+# Hiển thị 5 cột chỉ tiêu chính
 col_dt1, col_dt2, col_dt3, col_dt4, col_dt5 = st.columns(5)
 col_dt1.metric("Tổng Doanh Số (Đã XB & TT)", f"{doanh_so:,.0f} VNĐ")
 col_dt2.metric("Tổng Giá Vốn", f"{gia_von:,.0f} VNĐ")
 col_dt3.metric("Chi Phí Phát Sinh (Tự Nhập)", f"{chi_phi_tu_nhap:,.0f} VNĐ")
 col_dt4.metric("Chi Phí Thanh Toán NVL, NCC", f"{thanh_toan_ncc:,.0f} VNĐ")
-col_dt5.metric("TK HKD hiện có", f"{tk_hkd_hien_co:,.0f} VNĐ")
+col_dt5.metric(
+    "TK HKD hiện có",
+    f"{tk_hkd_hien_co:,.0f} VNĐ",
+    delta=f"+{nap_tk_hkd:,.0f} Nạp HKD" if nap_tk_hkd > 0 else None
+)
+
+# Thanh đối chiếu công thức TK HKD rõ ràng
+st.markdown(
+    f"""
+    <div style="background: rgba(28, 131, 225, 0.08); border-left: 4px solid #1c83e1; padding: 10px 14px; border-radius: 6px; margin-top: 8px; font-size: 0.92rem;">
+        💳 <b>Đối chiếu TK HKD hiện có ({thang_chon_display}):</b>
+        Doanh số <b>{doanh_so:,.0f}</b>
+        + Nạp thêm TK HKD <b style="color:#00a854;">{nap_tk_hkd:,.0f}</b>
+        − Thanh toán NCC <b style="color:#d9363e;">{thanh_toan_ncc:,.0f}</b>
+        − Chi từ TK HKD <b style="color:#d9363e;">{chi_phi_tu_nhap_hkd:,.0f}</b>
+        = <b>{tk_hkd_hien_co:,.0f} VNĐ</b>
+    </div>
+    """,
+    unsafe_allow_html=True
+)
 
 st.markdown("<br>", unsafe_allow_html=True)
-color_ln = "#00cc00" if loi_nhuan_thang >= 0 else "#cc0000"
-st.markdown(f"<h2 style='text-align: center; color: {color_ln};'>LỢI NHUẬN THÁNG: {loi_nhuan_thang:,.0f} VNĐ</h2>", unsafe_allow_html=True)
+color_ln = "#00a854" if loi_nhuan_thang >= 0 else "#d9363e"
+bg_ln = "rgba(0, 168, 84, 0.08)" if loi_nhuan_thang >= 0 else "rgba(217, 54, 62, 0.08)"
+st.markdown(
+    f"""
+    <div style="background: {bg_ln}; border: 1px solid {color_ln}; border-radius: 10px; padding: 14px 18px; text-align: center;">
+        <div style="font-size: 0.9rem; opacity: 0.8; letter-spacing: 0.5px;">KẾT QUẢ KINH DOANH THÁNG {thang_chon_display}</div>
+        <h2 style="margin: 4px 0 0 0; color: {color_ln};">LỢI NHUẬN THÁNG: {loi_nhuan_thang:,.0f} VNĐ</h2>
+    </div>
+    """,
+    unsafe_allow_html=True
+)
 
 # ==========================================
-# KHU VỰC NHẬP & THEO DÕI CHI PHÍ TỰ NHẬP
+# KHU VỰC QUẢN LÝ THU CHI PHÁT SINH
 # ==========================================
 st.markdown("---")
-st.subheader("📝 Quản Lý Chi Phí Phát Sinh (Tự Nhập)")
+st.subheader("📝 Quản Lý Thu Chi Phát Sinh")
 
-col_form, col_table = st.columns([1, 2])
+ngay_mac_dinh_nhap = today if thang_chon_display == f"{today.month:02d}/{today.year}" else date(int(y_str), int(m_str), 1)
+col_form, col_table = st.columns([1.05, 1.95], gap="large")
 
-# Form nhập liệu
+# Cột trái: 2 tab nhập liệu tách biệt rõ ràng (Chi / Nạp tiền vào TK HKD)
 with col_form:
-    st.markdown("**Thêm chi phí mới**")
-    with st.form("form_nhap_chi_phi", clear_on_submit=True):
-        cp_ngay = st.date_input("Ngày phát sinh", date.today(), format="DD/MM/YYYY")
-        cp_diengiai = st.text_area("Diễn giải (VD: Tiền điện, nước, rác...)")
-        cp_sotien = st.number_input("Số tiền (VNĐ)", min_value=0.0, step=10000.0)
-        cp_tru_hkd = st.checkbox("💳 Chi từ TK HKD (Trừ trực tiếp vào TK HKD, không tính vào CP phát sinh)", value=False)
-        
-        if st.form_submit_button("💾 Lưu Chi Phí", type="primary", use_container_width=True):
-            if cp_sotien > 0 and cp_diengiai:
-                try:
-                    c.execute("INSERT INTO chi_phi_khac (ngay, dien_giai, so_tien, tru_tk_hkd) VALUES (%s, %s, %s, %s)",
-                              (cp_ngay.strftime("%Y-%m-%d"), cp_diengiai, cp_sotien, cp_tru_hkd))
-                    conn.commit()
-                    st.success("✅ Đã lưu chi phí thành công!")
-                    time.sleep(1)
-                    st.rerun()
-                except Exception as e:
-                    conn.rollback()
-                    st.error(f"Lỗi hệ thống: {e}")
-            else:
-                st.warning("⚠️ Vui lòng nhập diễn giải và số tiền phải lớn hơn 0.")
+    tab_chi, tab_nap_hkd = st.tabs(["📤 Ghi Nhận Chi", "📥 Nạp Tiền TK HKD"])
 
-# Bảng thể hiện
+    with tab_chi:
+        with st.form("form_nhap_chi_phi", clear_on_submit=True):
+            cp_ngay = st.date_input("Ngày phát sinh", ngay_mac_dinh_nhap, format="DD/MM/YYYY", key=f"ngay_chi_{thang_chon_display}")
+            cp_loai = st.radio(
+                "Phân loại khoản chi:",
+                ["🧾 Chi phí phát sinh", "💳 Chi từ TK HKD"],
+                index=0,
+                help="• Chi phí phát sinh: tính vào Chi phí phát sinh & trừ Lợi nhuận tháng.\n• Chi từ TK HKD: trừ trực tiếp vào TK HKD hiện có, không tính vào CP phát sinh."
+            )
+            cp_sotien = st.number_input("Số tiền chi (VNĐ)", min_value=0.0, step=50000.0, format="%.0f")
+            cp_diengiai = st.text_area("Diễn giải", placeholder="VD: Tiền điện, nước, rác, mua vật tư, rút tiền TK HKD...", height=95)
+
+            if st.form_submit_button("💸 Lưu Khoản Chi", type="primary", use_container_width=True):
+                if cp_sotien > 0 and cp_diengiai.strip():
+                    la_chi_hkd = (cp_loai == "💳 Chi từ TK HKD")
+                    loai_luu = "Chi TK HKD" if la_chi_hkd else "Chi phí phát sinh"
+                    try:
+                        c.execute(
+                            "INSERT INTO chi_phi_khac (ngay, dien_giai, so_tien, tru_tk_hkd, loai_gd) VALUES (%s, %s, %s, %s, %s)",
+                            (cp_ngay.strftime("%Y-%m-%d"), cp_diengiai.strip(), float(cp_sotien), la_chi_hkd, loai_luu)
+                        )
+                        conn.commit()
+                        st.success(f"✅ Đã lưu khoản **{loai_luu}** thành công!")
+                        time.sleep(0.9)
+                        st.rerun()
+                    except Exception as e:
+                        conn.rollback()
+                        st.error(f"Lỗi hệ thống: {e}")
+                else:
+                    st.warning("⚠️ Vui lòng nhập diễn giải và số tiền phải lớn hơn 0.")
+
+    with tab_nap_hkd:
+        st.info("💡 Khoản nạp được **cộng trực tiếp vào TK HKD hiện có** của tháng tương ứng, không tính vào Doanh số hay Lợi nhuận tháng.")
+        with st.form("form_nap_tk_hkd", clear_on_submit=True):
+            nap_ngay = st.date_input("Ngày nạp tiền", ngay_mac_dinh_nhap, format="DD/MM/YYYY", key=f"ngay_nap_{thang_chon_display}")
+            nap_sotien = st.number_input("Số tiền nạp vào TK HKD (VNĐ)", min_value=0.0, step=100000.0, format="%.0f")
+            nap_diengiai = st.text_area("Nội dung / Nguồn nạp", placeholder="VD: Nạp bổ sung vốn lưu động, chuyển từ TK cá nhân vào TK HKD...", height=95)
+
+            if st.form_submit_button("💰 Nạp Tiền Vào TK HKD", type="primary", use_container_width=True):
+                if nap_sotien > 0 and nap_diengiai.strip():
+                    try:
+                        c.execute(
+                            "INSERT INTO chi_phi_khac (ngay, dien_giai, so_tien, tru_tk_hkd, loai_gd) VALUES (%s, %s, %s, %s, %s)",
+                            (nap_ngay.strftime("%Y-%m-%d"), nap_diengiai.strip(), float(nap_sotien), False, "Nạp TK HKD")
+                        )
+                        conn.commit()
+                        st.success(f"✅ Đã nạp **{nap_sotien:,.0f} VNĐ** vào TK HKD hiện có!")
+                        time.sleep(0.9)
+                        st.rerun()
+                    except Exception as e:
+                        conn.rollback()
+                        st.error(f"Lỗi hệ thống: {e}")
+                else:
+                    st.warning("⚠️ Vui lòng nhập nội dung nạp và số tiền phải lớn hơn 0.")
+
+# Cột phải: Tổng hợp nhanh & Bảng Thu Chi Phát Sinh trong tháng
 with col_table:
-    st.markdown(f"**Bảng chi phí đã nhập trong {thang_chon_display}**")
-    try:
-        df_cp = pd.read_sql("SELECT id, ngay, dien_giai, so_tien, COALESCE(tru_tk_hkd, FALSE) AS tru_tk_hkd FROM chi_phi_khac WHERE ngay LIKE %s ORDER BY id DESC", conn, params=(pattern_thang_iso,))
-        if not df_cp.empty:
-            df_hien_thi = df_cp.copy()
-            df_hien_thi.insert(0, "Xóa", False)
-            df_hien_thi.columns = ['Xóa', 'ID', 'Ngày', 'Diễn Giải', 'Số Tiền (VNĐ)', 'TK HKD']
-            
+    st.markdown(f"**📋 Bảng thu chi phát sinh trong tháng {thang_chon_display}**")
+
+    # 3 chỉ số tóm tắt thu chi phát sinh trong tháng
+    m_tc1, m_tc2, m_tc3 = st.columns(3)
+    m_tc1.metric("💰 Nạp vào TK HKD", f"+{nap_tk_hkd:,.0f} VNĐ")
+    m_tc2.metric("💳 Chi từ TK HKD", f"-{chi_phi_tu_nhap_hkd:,.0f} VNĐ")
+    m_tc3.metric("🧾 CP Phát Sinh (Lợi nhuận)", f"-{chi_phi_tu_nhap:,.0f} VNĐ")
+
+    if not df_tc_thang.empty:
+        loc_phan_loai = st.radio(
+            "Lọc hiển thị:",
+            ["Tất cả", "💰 Nạp TK HKD", "💳 Chi TK HKD", "🧾 Chi phí phát sinh"],
+            horizontal=True,
+            label_visibility="collapsed",
+            key=f"loc_tc_{thang_chon_display}"
+        )
+
+        map_loc = {
+            "💰 Nạp TK HKD": "Nạp TK HKD",
+            "💳 Chi TK HKD": "Chi TK HKD",
+            "🧾 Chi phí phát sinh": "Chi phí phát sinh",
+        }
+        df_hien_thi_goc = (
+            df_tc_thang.copy()
+            if loc_phan_loai == "Tất cả"
+            else df_tc_thang[df_tc_thang['phan_loai'] == map_loc[loc_phan_loai]].copy()
+        )
+
+        def fmt_ngay_vn(val):
+            try:
+                return datetime.strptime(str(val).strip(), "%Y-%m-%d").strftime("%d/%m/%Y")
+            except Exception:
+                return str(val)
+
+        def fmt_nhan_loai(val):
+            if val == "Nạp TK HKD":
+                return "🟢 Nạp TK HKD"
+            if val == "Chi TK HKD":
+                return "🔴 Chi TK HKD"
+            return "🟠 Chi phí phát sinh"
+
+        def fmt_tac_dong(val):
+            if val == "Nạp TK HKD":
+                return "+ TK HKD"
+            if val == "Chi TK HKD":
+                return "- TK HKD"
+            return "- Lợi nhuận"
+
+        def fmt_so_tien(row):
+            dau = "+" if row['phan_loai'] == "Nạp TK HKD" else "-"
+            return f"{dau}{row['so_tien']:,.0f}"
+
+        if not df_hien_thi_goc.empty:
+            df_hien_thi = pd.DataFrame({
+                "Xóa": False,
+                "ID": df_hien_thi_goc['id'].astype(int),
+                "Ngày": df_hien_thi_goc['ngay'].apply(fmt_ngay_vn),
+                "Phân Loại": df_hien_thi_goc['phan_loai'].apply(fmt_nhan_loai),
+                "Số Tiền (VNĐ)": df_hien_thi_goc.apply(fmt_so_tien, axis=1),
+                "Tác Động": df_hien_thi_goc['phan_loai'].apply(fmt_tac_dong),
+                "Diễn Giải": df_hien_thi_goc['dien_giai'].fillna("")
+            })
+
             st.caption("💡 Tích chọn vào cột **🗑️ Xóa** nếu muốn xóa dòng nhập sai.")
             edited_cp = st.data_editor(
                 df_hien_thi,
@@ -238,13 +392,14 @@ with col_table:
                     "Xóa": st.column_config.CheckboxColumn("🗑️ Xóa", default=False),
                     "ID": st.column_config.NumberColumn("ID", disabled=True),
                     "Ngày": st.column_config.TextColumn("Ngày", disabled=True),
+                    "Phân Loại": st.column_config.TextColumn("Phân Loại", disabled=True),
+                    "Số Tiền (VNĐ)": st.column_config.TextColumn("Số Tiền (VNĐ)", disabled=True),
+                    "Tác Động": st.column_config.TextColumn("Tác Động", disabled=True),
                     "Diễn Giải": st.column_config.TextColumn("Diễn Giải", disabled=True),
-                    "Số Tiền (VNĐ)": st.column_config.NumberColumn("Số Tiền (VNĐ)", format="%.0f", disabled=True),
-                    "TK HKD": st.column_config.CheckboxColumn("Trừ TK HKD", disabled=True)
                 },
-                use_container_width=True, 
+                use_container_width=True,
                 hide_index=True,
-                key=f"editor_chi_phi_{thang_chon_display}"
+                key=f"editor_thu_chi_{thang_chon_display}_{loc_phan_loai}"
             )
 
             selected_del = edited_cp[edited_cp["Xóa"] == True]
@@ -255,13 +410,13 @@ with col_table:
                         for cp_id in ids_to_del:
                             c.execute("DELETE FROM chi_phi_khac WHERE id = %s", (cp_id,))
                         conn.commit()
-                        st.success(f"✅ Đã xóa thành công {len(ids_to_del)} dòng chi phí!")
-                        time.sleep(1)
+                        st.success(f"✅ Đã xóa thành công {len(ids_to_del)} dòng!")
+                        time.sleep(0.9)
                         st.rerun()
                     except Exception as e:
                         conn.rollback()
-                        st.error(f"Lỗi khi xóa chi phí: {e}")
+                        st.error(f"Lỗi khi xóa dữ liệu: {e}")
         else:
-            st.info(f"Chưa có chi phí tự nhập nào được ghi nhận trong {thang_chon_display}.")
-    except:
-        st.info(f"Chưa có chi phí tự nhập nào được ghi nhận trong {thang_chon_display}.")
+            st.info(f"Không có giao dịch loại **{loc_phan_loai}** trong tháng {thang_chon_display}.")
+    else:
+        st.info(f"Chưa có giao dịch thu chi phát sinh nào được ghi nhận trong tháng {thang_chon_display}.")
