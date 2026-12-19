@@ -60,6 +60,28 @@ if role == "employee":
 
 st.header("🏭 Hệ Thống Điều Hành & Kế Hoạch Máy Ép")
 conn = get_connection()
+
+# Kiểm tra kết nối (Neon ngủ đông / kết nối cache bị đóng) -> tự kết nối lại
+def kiem_tra_du_lieu_thuc_te(connection):
+    try:
+        if connection.closed != 0:
+            return False
+        cur = connection.cursor()
+        cur.execute("SELECT 1")
+        cur.fetchone()
+        return True
+    except:
+        return False
+
+if not kiem_tra_du_lieu_thuc_te(conn):
+    st.cache_resource.clear()
+    conn = get_connection()
+    if not kiem_tra_du_lieu_thuc_te(conn):
+        st.error("🚨 Mất kết nối cơ sở dữ liệu. Vui lòng tải lại kết nối.")
+        if st.button("🔄 Bấm vào đây để tải lại kết nối", type="primary"):
+            st.rerun()
+        st.stop()
+
 c = conn.cursor()
 
 # ==========================================
