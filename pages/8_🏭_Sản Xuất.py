@@ -173,7 +173,7 @@ with tab1:
             
             if not df_m.empty:
                 for sp, group in df_m.groupby('san_pham'):
-                    row = {"Sản Phẩm": sp}
+                    row = {"Chọn SP có sẵn": None, "Sản Phẩm": sp}
                     for d in date_cols: row[d] = None 
                     
                     dt_val = "Tất cả"
@@ -190,14 +190,19 @@ with tab1:
                     records.append(row)
                     
             if len(records) == 0:
-                empty_row = {"Sản Phẩm": None}
+                empty_row = {"Chọn SP có sẵn": None, "Sản Phẩm": None}
                 for d in date_cols: empty_row[d] = None
                 empty_row["Đổi Thùng"] = "Tất cả"
                 records = [empty_row.copy() for _ in range(2)]
                 
             df_table = pd.DataFrame(records)
             
-            col_cfg = {"Sản Phẩm": st.column_config.SelectboxColumn("Sản Phẩm", options=list_sp, width="large")}
+            col_cfg = {
+                "Chọn SP có sẵn": st.column_config.SelectboxColumn("📋 Chọn SP có sẵn", options=list_sp, width="medium",
+                                                                   help="Chọn sản phẩm từ danh mục. Nếu chọn ở đây thì sẽ dùng tên này khi lưu."),
+                "Sản Phẩm": st.column_config.TextColumn("✏️ Sản Phẩm (tự nhập/sửa)", width="large",
+                                                         help="Tự gõ hoặc sửa tên sản phẩm. Dùng khi ô 'Chọn SP có sẵn' để trống."),
+            }
             for d in date_cols:
                 col_cfg[d] = st.column_config.NumberColumn(d, min_value=0.0, format="%g", width="small")
             col_cfg["Đổi Thùng"] = st.column_config.SelectboxColumn("Đổi Thùng", options=list_doi_thung, default="Tất cả", width="medium")
@@ -219,8 +224,15 @@ with tab1:
                     
                     for may, edf in edited_dfs.items():
                         for _, row in edf.iterrows():
-                            sp = row.get("Sản Phẩm")
-                            if not sp or pd.isna(sp) or sp == "-- Chưa có Sản Phẩm --": continue
+                            sp_chon = row.get("Chọn SP có sẵn")
+                            sp_nhap = row.get("Sản Phẩm")
+                            if sp_chon is not None and pd.notna(sp_chon) and str(sp_chon).strip() and sp_chon != "-- Chưa có Sản Phẩm --":
+                                sp = str(sp_chon).strip()
+                            elif sp_nhap is not None and pd.notna(sp_nhap) and str(sp_nhap).strip():
+                                sp = str(sp_nhap).strip()
+                            else:
+                                continue
+                            if sp == "-- Chưa có Sản Phẩm --": continue
                             
                             dt_val = row.get("Đổi Thùng", "Tất cả")
                             
